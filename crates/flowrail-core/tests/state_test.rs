@@ -162,3 +162,114 @@ fn test_state_machine_contagion_barrier_and_rollback() {
     assert_eq!(session.plan.gates[0].status, GateStatus::Unlocked);
     assert_eq!(session.phase, SessionPhase::ActiveGate(0));
 }
+
+fn make_gate(gate_index: usize, status: GateStatus, file_path: &str) -> CorridorGate {
+    CorridorGate {
+        gate_index,
+        status,
+        node: SemanticNode {
+            symbol_id: format!("{}#Sym{}", file_path, gate_index),
+            display_name: format!("Sym{}", gate_index),
+            file_path: file_path.to_string(),
+            byte_range: (0, 10),
+            line_range: (1, 2),
+            role: NodeRole::BusinessLogic,
+            signature_hash: "hash_orig".to_string(),
+            mutates_domain_state: false,
+            is_exported: true,
+        },
+        upstream_contracts: Vec::new(),
+        downstream_in_corridor: Vec::new(),
+        blast_radius: BlastRadiusReport::safe_internal(),
+    }
+}
+
+#[test]
+fn test_blocked_gate_status_resets_on_corrected_proposal() {
+    let guard = TempDirGuard::new("flowrail_state_blocked_test");
+    let temp_dir = guard.path().to_path_buf();
+
+    let plan = CorridorPlan {
+        corridor_id: "cor_test_blocked".to_string(),
+        intent: SliceIntent::MutateContract,
+        entry_gate_symbol: "entry".to_string(),
+        target_mutation_symbol: None,
+        gates: vec![
+            make_gate(0, GateStatus::Unlocked, "src/a.ts"),
+            make_gate(1, GateStatus::Locked, "src/b.ts"),
+        ],
+        pruned_nodes: Vec::new(),
+    };
+
+    let mut session = CorridorSession::new(plan, temp_dir);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+
+    // 1. Syntax-invalid proposal blocks the gate
+    session
+        .record_proposed_edit(
+            0,
+            "original".to_string(),
+            true,
+            "broken (".to_string(),
+            "hash_orig".to_string(),
+            "hash_orig".to_string(),
+            vec!["TS1005: ')' expected.".to_string()],
+            false,
+        )
+        .expect("Recording a failing proposal should succeed");
+    assert_eq!(session.plan.gates[0].status, GateStatus::Blocked);
+    assert!(matches!(
+        session.phase,
+        SessionPhase::BlockedAtGate { gate_index: 0, .. }
+    ));
+    assert!(
+        session.advance_gate().is_err(),
+        "A blocked gate must not advance"
+    );
+
+    // 2. Corrected proposal on the same gate clears Blocked without advancing first
+    session
+        .record_proposed_edit(
+            0,
+            "original".to_string(),
+            true,
+            "fixed();".to_string(),
+            "hash_orig".to_string(),
+            "hash_orig".to_string(),
+            Vec::new(),
+            false,
+        )
+        .expect("Recording a corrected proposal should succeed");
+    assert_eq!(
+        session.plan.gates[0].status,
+        GateStatus::Unlocked,
+        "Successful correction must clear the Blocked status"
+    );
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+    assert_eq!(
+        session.plan.gates[1].status,
+        GateStatus::Locked,
+        "Unrelated gates must stay untouched"
+    );
+
+    // 3. The corrected gate can now advance
+    let phase = session.advance_gate().expect("Corrected gate must advance");
+    assert_eq!(phase, SessionPhase::ActiveGate(1));
+    assert_eq!(session.plan.gates[0].status, GateStatus::Verified);
+
+    // 4. A failing proposal on the new active gate blocks it again
+    session
+        .record_proposed_edit(
+            1,
+            "original".to_string(),
+            true,
+            "broken (".to_string(),
+            "hash_orig".to_string(),
+            "hash_orig".to_string(),
+            vec!["TS1005: ')' expected.".to_string()],
+            false,
+        )
+        .expect("Recording a failing proposal should succeed");
+    assert_eq!(session.plan.gates[1].status, GateStatus::Blocked);
+    assert!(session.advance_gate().is_err());
+}

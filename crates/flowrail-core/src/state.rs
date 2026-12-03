@@ -153,6 +153,8 @@ impl CorridorSession {
                 reason: format!("TypeScript syntax/semantic errors:\n{}", err_summary),
             };
         } else {
+            // A clean re-proposal clears a previous Blocked status so phase and status agree.
+            self.plan.gates[gate_index].status = GateStatus::Unlocked;
             self.phase = SessionPhase::ActiveGate(gate_index);
         }
 
