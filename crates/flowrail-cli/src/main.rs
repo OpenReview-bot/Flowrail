@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use flowrail_core::artifact::FlowrailArtifact;
 use flowrail_core::frecency::FrecencyStore;
 use flowrail_core::git::GitStatusResolver;
-use flowrail_core::grep::CorridorGrep;
+use flowrail_core::grep::{CorridorGrep, GrepMode};
 use flowrail_core::pruning::PruningConfig;
 use flowrail_core::search::FuzzySearchEngine;
 use flowrail_core::slicer::{CorridorSlicer, SliceIntent};
@@ -44,6 +44,9 @@ enum Commands {
     /// Fast in-memory content grep with definition-first filtering
     Grep {
         query: String,
+        /// Treat the query as a regex pattern instead of literal text
+        #[arg(long, default_value_t = false)]
+        regex: bool,
         #[arg(long, default_value_t = false)]
         definitions_only: bool,
         #[arg(long, default_value_t = 30)]
@@ -211,6 +214,7 @@ fn main() -> Result<()> {
         }
         Commands::Grep {
             query,
+            regex,
             definitions_only,
             max_matches,
             context,
@@ -223,6 +227,11 @@ fn main() -> Result<()> {
                 &workspace,
                 &files,
                 &query,
+                if regex {
+                    GrepMode::Regex
+                } else {
+                    GrepMode::Literal
+                },
                 definitions_only,
                 None,
                 context,
@@ -780,6 +789,7 @@ fn main() -> Result<()> {
                 &fixture_dir,
                 &files,
                 "processCheckout",
+                GrepMode::Literal,
                 true,
                 None,
                 1,

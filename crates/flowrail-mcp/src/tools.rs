@@ -3,7 +3,7 @@ use flowrail_core::artifact::{AiEnrichment, FlowrailArtifact};
 use flowrail_core::frecency::FrecencyStore;
 use flowrail_core::git::GitStatusResolver;
 use flowrail_core::graph::{CodebaseGraph, NodeRole};
-use flowrail_core::grep::{CorridorGrep, GrepScope};
+use flowrail_core::grep::{CorridorGrep, GrepMode, GrepScope};
 use flowrail_core::pruning::PruningConfig;
 use flowrail_core::search::FuzzySearchEngine;
 use flowrail_core::slicer::{CorridorSlicer, GateStatus, SliceIntent};
@@ -105,7 +105,8 @@ impl CorridorMcpEngine {
                         "type": "object",
                         "required": ["query"],
                         "properties": {
-                            "query": { "type": "string", "description": "Search term or regex pattern" },
+                            "query": { "type": "string", "description": "Search term: exact literal text by default, or a regex pattern when mode is 'regex'" },
+                            "mode": { "type": "string", "enum": ["literal", "regex"], "default": "literal", "description": "'literal' matches the query as exact text; 'regex' compiles the query as a regular expression and errors on invalid patterns" },
                             "scope": { "type": "string", "enum": ["corridor", "workspace"], "default": "corridor", "description": "corridor restricts grep strictly to files in the active corridor session to prevent context pollution" },
                             "definitions_only": { "type": "boolean", "default": false, "description": "Restricts matches to declaration lines (export function, interface, class, type)" },
                             "case_sensitive": { "type": "boolean", "description": "Smart-case applies when omitted" },
@@ -121,7 +122,8 @@ impl CorridorMcpEngine {
                         "type": "object",
                         "required": ["query"],
                         "properties": {
-                            "query": { "type": "string", "description": "Search term or regex pattern" },
+                            "query": { "type": "string", "description": "Search term: exact literal text by default, or a regex pattern when mode is 'regex'" },
+                            "mode": { "type": "string", "enum": ["literal", "regex"], "default": "literal", "description": "'literal' matches the query as exact text; 'regex' compiles the query as a regular expression and errors on invalid patterns" },
                             "scope": { "type": "string", "enum": ["corridor", "workspace"], "default": "corridor" },
                             "definitions_only": { "type": "boolean", "default": false },
                             "case_sensitive": { "type": "boolean" },
@@ -487,6 +489,21 @@ impl CorridorMcpEngine {
             }
         };
 
+        let mode_str = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("literal");
+        let mode = match mode_str {
+            "literal" => GrepMode::Literal,
+            "regex" => GrepMode::Regex,
+            _ => {
+                return Err(anyhow!(
+                    "Invalid mode '{}'. Use 'literal' or 'regex'",
+                    mode_str
+                ));
+            }
+        };
+
         let definitions_only = args
             .get("definitions_only")
             .and_then(|v| v.as_bool())
@@ -532,6 +549,7 @@ impl CorridorMcpEngine {
             &self.workspace_root,
             &target_files,
             query,
+            mode,
             definitions_only,
             case_sensitive,
             context_lines,
@@ -543,6 +561,7 @@ impl CorridorMcpEngine {
 
         Ok(serde_json::to_string_pretty(&json!({
             "query": query,
+            "mode": mode_str,
             "scope": scope_str,
             "total_matches": report.total_matches,
             "files_matched": report.files.len(),

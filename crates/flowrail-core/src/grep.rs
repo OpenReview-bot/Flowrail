@@ -12,6 +12,12 @@ pub enum GrepScope {
     Corridor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrepMode {
+    Literal,
+    Regex,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepHitLine {
     pub line_number: usize,
@@ -41,6 +47,7 @@ impl CorridorGrep {
         workspace_root: &Path,
         files: &[PathBuf],
         query: &str,
+        mode: GrepMode,
         definitions_only: bool,
         case_sensitive: Option<bool>,
         context_lines: usize,
@@ -49,12 +56,19 @@ impl CorridorGrep {
     ) -> Result<GrepReport> {
         let is_case_sens =
             case_sensitive.unwrap_or_else(|| query.chars().any(|c| c.is_uppercase()));
-        let pattern_str = if is_case_sens {
-            regex::escape(query)
-        } else {
-            format!("(?i){}", regex::escape(query))
+        // Literal mode escapes metacharacters so the query matches as exact text; regex mode compiles the query as-is.
+        let pattern_str = match (mode, is_case_sens) {
+            (GrepMode::Literal, true) => regex::escape(query),
+            (GrepMode::Literal, false) => format!("(?i){}", regex::escape(query)),
+            (GrepMode::Regex, true) => query.to_string(),
+            (GrepMode::Regex, false) => format!("(?i){}", query),
         };
-        let re = Regex::new(&pattern_str)?;
+        let re = Regex::new(&pattern_str).map_err(|e| match mode {
+            GrepMode::Regex => anyhow::anyhow!(
+                "Invalid regex pattern '{query}': {e}. Fix the pattern or retry with mode 'literal'."
+            ),
+            GrepMode::Literal => anyhow::anyhow!("Failed to compile search pattern: {e}"),
+        })?;
 
         let mut file_results = Vec::new();
         let mut total_matches = 0;
