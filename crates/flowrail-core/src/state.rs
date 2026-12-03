@@ -3,6 +3,7 @@ use crate::slicer::{BlastRadiusReport, CorridorGate, CorridorPlan, GateStatus};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,7 +349,16 @@ impl CorridorSession {
             std::fs::create_dir_all(parent)?;
         }
         let serialized = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, serialized)?;
+        // Stage beside the target and rename, so a crash mid-save keeps the previous journal intact.
+        let tmp_path = path.with_extension("json.tmp");
+        let mut tmp_file = std::fs::File::create(&tmp_path)?;
+        tmp_file.write_all(serialized.as_bytes())?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 }

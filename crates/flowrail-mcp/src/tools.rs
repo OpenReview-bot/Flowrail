@@ -874,6 +874,27 @@ impl CorridorMcpEngine {
             }))?);
         }
 
+        // Persist the rollback checkpoint before mutating: success must imply a durable journal.
+        session.record_proposed_edit(
+            gate_index,
+            original_content,
+            file_existed_originally,
+            new_content.clone(),
+            pre_hash.clone(),
+            post_hash.clone(),
+            diagnostics.clone(),
+            ack_blast,
+        )?;
+
+        let state_file = self.workspace_root.join(".corridor/active_session.json");
+        session.save_to_disk(&state_file).map_err(|e| {
+            anyhow!(
+                "CHECKPOINT_PERSISTENCE_FAILED: edit to {} was not applied because its rollback checkpoint could not be saved: {}",
+                rel_path,
+                e
+            )
+        })?;
+
         // Write proposed edit to working tree
         if let Some(parent) = abs_path.parent() {
             fs::create_dir_all(parent)?;
@@ -883,20 +904,6 @@ impl CorridorMcpEngine {
         // Record frecency and invalidate git cache
         self.frecency.record_access(&rel_path);
         self.git_resolver.invalidate();
-
-        session.record_proposed_edit(
-            gate_index,
-            original_content,
-            file_existed_originally,
-            new_content,
-            pre_hash.clone(),
-            post_hash.clone(),
-            diagnostics.clone(),
-            ack_blast,
-        )?;
-
-        let state_file = self.workspace_root.join(".corridor/active_session.json");
-        let _ = session.save_to_disk(&state_file);
 
         let artifact = FlowrailArtifact::from_session(session, Some(&self.git_resolver));
         let artifact_path = artifact.save_to_workspace(&self.workspace_root).ok();

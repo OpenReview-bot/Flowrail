@@ -162,3 +162,66 @@ fn test_state_machine_contagion_barrier_and_rollback() {
     assert_eq!(session.plan.gates[0].status, GateStatus::Unlocked);
     assert_eq!(session.phase, SessionPhase::ActiveGate(0));
 }
+
+#[test]
+fn test_save_to_disk_failure_leaves_previous_journal_intact() {
+    let guard = TempDirGuard::new("flowrail_state_atomic_save");
+    let temp_dir = guard.path().to_path_buf();
+
+    let gate0 = CorridorGate {
+        gate_index: 0,
+        status: GateStatus::Unlocked,
+        node: SemanticNode {
+            symbol_id: "src/app.ts#main".to_string(),
+            display_name: "main".to_string(),
+            file_path: "src/app.ts".to_string(),
+            byte_range: (0, 10),
+            line_range: (1, 2),
+            role: NodeRole::EntryGate,
+            signature_hash: "hash_orig".to_string(),
+            mutates_domain_state: false,
+            is_exported: true,
+        },
+        upstream_contracts: Vec::new(),
+        downstream_in_corridor: Vec::new(),
+        blast_radius: BlastRadiusReport::safe_internal(),
+    };
+    let plan = CorridorPlan {
+        corridor_id: "cor_atomic_save".to_string(),
+        intent: SliceIntent::MutateContract,
+        entry_gate_symbol: "src/app.ts#main".to_string(),
+        target_mutation_symbol: None,
+        gates: vec![gate0],
+        pruned_nodes: Vec::new(),
+    };
+    let session = CorridorSession::new(plan, temp_dir.clone());
+
+    let journal = temp_dir.join(".corridor/active_session.json");
+    session.save_to_disk(&journal).unwrap();
+    let good_bytes = fs::read(&journal).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&good_bytes).unwrap()).unwrap();
+    assert_eq!(parsed["plan"]["corridor_id"], "cor_atomic_save");
+
+    // A failure while staging the replacement must not touch the live journal.
+    let tmp_path = journal.with_extension("json.tmp");
+    fs::create_dir_all(&tmp_path).unwrap();
+    assert!(
+        session.save_to_disk(&journal).is_err(),
+        "Save must fail when the staged replacement cannot be written"
+    );
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        good_bytes,
+        "Previous journal must stay intact when a save fails"
+    );
+    fs::remove_dir_all(&tmp_path).unwrap();
+
+    // A successful save replaces the journal and leaves no staging file behind.
+    session.save_to_disk(&journal).unwrap();
+    assert!(
+        !tmp_path.exists(),
+        "Staging file must be renamed away after a successful save"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), good_bytes);
+}
