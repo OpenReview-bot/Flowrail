@@ -315,6 +315,61 @@ fn test_rollback_newly_created_file_deletes_file() {
 }
 
 #[test]
+fn test_propose_edit_unreadable_original_rejects_and_preserves_bytes() {
+    let guard = TempDirGuard::new("flowrail_mcp_unreadable");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src/checkout")).unwrap();
+
+    let file_path = "src/checkout/checkout.controller.ts";
+    let abs_path = temp_dir.join(file_path);
+    let original_bytes: Vec<u8> = b"export class CheckoutController {}\n\xff\xfe\x00".to_vec();
+    fs::write(&abs_path, &original_bytes).unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    let symbol_id = format!("{}#CheckoutController.processCheckout", file_path);
+    graph.upsert_node(SemanticNode {
+        symbol_id: symbol_id.clone(),
+        display_name: "CheckoutController.processCheckout".to_string(),
+        file_path: file_path.to_string(),
+        byte_range: (0, 100),
+        line_range: (1, 5),
+        role: NodeRole::EntryGate,
+        signature_hash: "hash_init".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": symbol_id,
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+
+    let edit_res = engine.dispatch_tool(
+        "corridor_propose_edit",
+        &json!({
+            "gate_index": 0,
+            "new_file_content": "export class CheckoutController { /* replaced */ }\n"
+        }),
+    );
+    assert!(
+        edit_res.is_err(),
+        "propose_edit on an unreadable original must be rejected, got: {:?}",
+        edit_res
+    );
+    assert_eq!(
+        fs::read(&abs_path).unwrap(),
+        original_bytes,
+        "original bytes must be untouched after a rejected propose_edit"
+    );
+}
+
+#[test]
 fn test_mcp_artifact_export_and_enrichment() {
     let guard = TempDirGuard::new("flowrail_mcp_art");
     let temp_dir = guard.path().to_path_buf();

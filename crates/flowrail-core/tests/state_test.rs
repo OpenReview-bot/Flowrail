@@ -36,6 +36,118 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn single_gate_session(temp_dir: &PathBuf, file_path: &str) -> CorridorSession {
+    let node = SemanticNode {
+        symbol_id: format!("{}#Thing", file_path),
+        display_name: "Thing".to_string(),
+        file_path: file_path.to_string(),
+        byte_range: (0, 10),
+        line_range: (1, 2),
+        role: NodeRole::BusinessLogic,
+        signature_hash: "hash_orig".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    };
+    let gate = CorridorGate {
+        gate_index: 0,
+        status: GateStatus::Unlocked,
+        node,
+        upstream_contracts: Vec::new(),
+        downstream_in_corridor: Vec::new(),
+        blast_radius: BlastRadiusReport::safe_internal(),
+    };
+    let plan = CorridorPlan {
+        corridor_id: "cor_test_snapshot".to_string(),
+        intent: SliceIntent::MutateContract,
+        entry_gate_symbol: "entry".to_string(),
+        target_mutation_symbol: None,
+        gates: vec![gate],
+        pruned_nodes: Vec::new(),
+    };
+    CorridorSession::new(plan, temp_dir.clone())
+}
+
+#[test]
+fn test_unreadable_original_rejects_edit_and_preserves_bytes() {
+    let guard = TempDirGuard::new("flowrail_state_unreadable");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    let file = temp_dir.join("src/binary.ts");
+    let original_bytes: Vec<u8> = b"export const a = 1;\n\xff\xfe\x00".to_vec();
+    fs::write(&file, &original_bytes).unwrap();
+
+    let mut session = single_gate_session(&temp_dir, "src/binary.ts");
+
+    let snapshot_err = session
+        .get_or_snapshot_file(0, "src/binary.ts")
+        .expect_err("snapshot of an unreadable file must error");
+    assert!(
+        snapshot_err.to_string().contains("SNAPSHOT_READ_FAILED"),
+        "snapshot error must cite SNAPSHOT_READ_FAILED: {}",
+        snapshot_err
+    );
+
+    let result = session.propose_gate_edit(
+        0,
+        "src/binary.ts",
+        "export const a = 2;\n",
+        "hash_new",
+        false,
+    );
+    assert!(
+        result.is_err(),
+        "edit against an unreadable original must be rejected"
+    );
+    assert!(
+        session.checkpoints.is_empty(),
+        "no checkpoint may be recorded for a rejected edit"
+    );
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        original_bytes,
+        "original bytes must be untouched after a rejected edit"
+    );
+}
+
+#[test]
+fn test_snapshot_distinguishes_empty_file_from_missing_file() {
+    let guard = TempDirGuard::new("flowrail_state_empty_vs_missing");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    let empty_file = temp_dir.join("src/empty.ts");
+    fs::write(&empty_file, "").unwrap();
+
+    let mut session = single_gate_session(&temp_dir, "src/empty.ts");
+    let (content, existed) = session
+        .get_or_snapshot_file(0, "src/empty.ts")
+        .expect("empty file snapshots cleanly");
+    assert_eq!(content, "");
+    assert!(
+        existed,
+        "an existing empty file must report file_existed_originally=true"
+    );
+
+    let (content, existed) = session
+        .get_or_snapshot_file(0, "src/missing.ts")
+        .expect("missing file snapshots cleanly");
+    assert_eq!(content, "");
+    assert!(
+        !existed,
+        "a missing file must report file_existed_originally=false"
+    );
+
+    // Editing the empty file works, and rollback restores an existing empty file (not a deletion).
+    session
+        .propose_gate_edit(0, "src/empty.ts", "export const a = 1;\n", "hash_new", false)
+        .expect("edit of an empty file should succeed");
+    session.rollback_to_gate(0).expect("rollback should succeed");
+    assert!(
+        empty_file.exists(),
+        "rollback must restore the empty file, not delete it"
+    );
+    assert_eq!(fs::read(&empty_file).unwrap(), b"");
+}
+
 #[test]
 fn test_state_machine_contagion_barrier_and_rollback() {
     let guard = TempDirGuard::new("flowrail_state_test");

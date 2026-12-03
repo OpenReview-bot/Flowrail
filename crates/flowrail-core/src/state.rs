@@ -159,13 +159,20 @@ impl CorridorSession {
         Ok(())
     }
 
-    pub fn get_or_snapshot_file(&self, gate_index: usize, file_path: &str) -> (String, bool) {
+    pub fn get_or_snapshot_file(&self, gate_index: usize, file_path: &str) -> Result<(String, bool)> {
         let abs_path = self.workspace_root.join(file_path);
         let file_existed = abs_path.exists();
         let original_content = if let Some(existing) = self.checkpoints.get(&gate_index) {
             existing.original_content.clone()
         } else if file_existed {
-            std::fs::read_to_string(&abs_path).unwrap_or_default()
+            // The snapshot is the rollback source, so a failed read must error instead of masquerading as empty content.
+            std::fs::read_to_string(&abs_path).map_err(|e| {
+                anyhow!(
+                    "SNAPSHOT_READ_FAILED: Cannot read {} to snapshot its original content: {}",
+                    file_path,
+                    e
+                )
+            })?
         } else {
             String::new()
         };
@@ -174,7 +181,7 @@ impl CorridorSession {
             .get(&gate_index)
             .map(|c| c.file_existed_originally)
             .unwrap_or(file_existed);
-        (original_content, file_existed_originally)
+        Ok((original_content, file_existed_originally))
     }
 
     pub fn propose_gate_edit(
@@ -187,7 +194,7 @@ impl CorridorSession {
     ) -> Result<()> {
         let abs_path = self.workspace_root.join(file_path);
         let (original_content, file_existed_originally) =
-            self.get_or_snapshot_file(gate_index, file_path);
+            self.get_or_snapshot_file(gate_index, file_path)?;
 
         let pre_hash = self
             .checkpoints
