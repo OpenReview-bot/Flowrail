@@ -154,6 +154,76 @@ fn test_cli_init() {
 }
 
 #[test]
+fn test_cli_init_rejects_unknown_target() {
+    let guard = TempDirGuard::new("flowrail_init_bad_target");
+    let temp_dir = guard.path();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(temp_dir.to_str().unwrap())
+        .arg("init")
+        .arg("--target")
+        .arg("typo")
+        .output()
+        .expect("flowrail init should run");
+
+    assert!(!output.status.success(), "unknown target must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cursor") && stderr.contains("antigravity"),
+        "error must list valid targets, got: {}",
+        stderr
+    );
+    assert_eq!(
+        std::fs::read_dir(temp_dir).unwrap().count(),
+        0,
+        "unknown target must leave the workspace untouched"
+    );
+}
+
+#[test]
+fn test_cli_init_supported_targets() {
+    let cases: [(&str, &str); 9] = [
+        ("cursor", ".cursor/mcp.json"),
+        ("claude", ".mcp.json"),
+        ("codex", ".codex/config.toml"),
+        ("opencode", ".opencode/opencode.json"),
+        ("windsurf", ".windsurf/mcp_config.json"),
+        ("zed", ".zed/settings.json"),
+        ("vscode", ".vscode/mcp.json"),
+        ("antigravity", "mcp_config.json"),
+        ("all", ".flowrail/mcp.json"),
+    ];
+
+    for (target, expected_file) in cases {
+        let guard = TempDirGuard::new("flowrail_init_target");
+        let temp_dir = guard.path();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+            .arg("--workspace")
+            .arg(temp_dir.to_str().unwrap())
+            .arg("init")
+            .arg("--target")
+            .arg(target)
+            .output()
+            .expect("flowrail init should run");
+
+        assert!(
+            output.status.success(),
+            "target '{}' must initialize: {}",
+            target,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            temp_dir.join(expected_file).exists(),
+            "target '{}' must create {}",
+            target,
+            expected_file
+        );
+    }
+}
+
+#[test]
 fn test_cli_artifact_lifecycle() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
