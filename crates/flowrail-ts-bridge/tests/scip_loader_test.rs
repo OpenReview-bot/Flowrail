@@ -52,6 +52,60 @@ export class CheckoutController {
 }
 
 #[test]
+fn test_build_from_directory_indexes_exported_arrow_functions() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_arrow_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src/checkout")).unwrap();
+
+    let service_code = r#"
+export const checkout = () => {
+    return 1;
+};
+"#;
+    fs::write(temp_dir.join("src/checkout/checkout.service.ts"), service_code).unwrap();
+
+    let controller_code = r#"
+import { checkout } from "./checkout.service";
+
+export class CheckoutController {
+    processCheckout(): number {
+        return checkout();
+    }
+}
+"#;
+    fs::write(
+        temp_dir.join("src/checkout/checkout.controller.ts"),
+        controller_code,
+    )
+    .unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    let checkout_node = graph.get_node_by_symbol("src/checkout/checkout.service.ts#checkout");
+    assert!(
+        checkout_node.is_some(),
+        "Exported const arrow function must be indexed as a graph node"
+    );
+    assert!(checkout_node.unwrap().is_exported);
+
+    // The arrow-function node participates in call edges from its importers.
+    let ctrl_idx = graph
+        .get_node_index("src/checkout/checkout.controller.ts#CheckoutController")
+        .expect("controller node");
+    let checkout_idx = graph
+        .get_node_index("src/checkout/checkout.service.ts#checkout")
+        .expect("checkout node index");
+    assert!(
+        graph.graph.find_edge(ctrl_idx, checkout_idx).is_some(),
+        "Controller must have a call edge to the arrow-function node"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn test_update_file_in_graph_removes_deleted_symbols() {
     let temp_dir =
         std::env::temp_dir().join(format!("flowrail_update_test_{}", std::process::id()));
