@@ -32,12 +32,26 @@ pub struct ImportSpecifierDetail {
     pub is_type_only: bool,
 }
 
+/// Result of analyzing one source file: the extracted symbols plus any parser
+/// diagnostics, so a recoverable partial parse is distinguishable from a clean one.
+#[derive(Debug, Clone, Default)]
+pub struct FileAnalysis {
+    pub symbols: Vec<ExtractedTsSymbol>,
+    pub parse_errors: Vec<String>,
+}
+
 pub struct TsAstSlicer;
 
 impl TsAstSlicer {
     /// Parses a TypeScript file using oxc and extracts all top-level exported/internal declarations
     /// along with their exact byte ranges and contract hashes.
     pub fn analyze_file(file_path: &Path, source_text: &str) -> Result<Vec<ExtractedTsSymbol>> {
+        Ok(Self::analyze_file_detailed(file_path, source_text)?.symbols)
+    }
+
+    /// Like `analyze_file`, but also returns the parser diagnostics: a malformed file
+    /// yields its recoverable symbols alongside the errors instead of looking complete.
+    pub fn analyze_file_detailed(file_path: &Path, source_text: &str) -> Result<FileAnalysis> {
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(file_path)
             .unwrap_or_default()
@@ -74,7 +88,10 @@ impl TsAstSlicer {
             }
         }
 
-        Ok(symbols)
+        Ok(FileAnalysis {
+            symbols,
+            parse_errors: ret.errors.iter().map(|e| e.to_string()).collect(),
+        })
     }
 
     /// Extracts all exported contracts from a TypeScript file for before/after mutation comparison.
