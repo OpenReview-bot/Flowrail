@@ -1,5 +1,5 @@
 use crate::graph::{NodeRole, SemanticNode};
-use crate::slicer::{BlastRadiusReport, CorridorGate, CorridorPlan, GateStatus};
+use crate::slicer::{BlastRadiusReport, CorridorGate, CorridorPlan, GateStatus, SliceIntent};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -218,6 +218,44 @@ impl CorridorSession {
         let idx = self.current_gate_index()?;
         if let SessionPhase::BlockedAtGate { reason, .. } = &self.phase {
             bail!("GATE_BLOCKED: Cannot advance Gate {}: {}", idx, reason);
+        }
+
+        if self.plan.intent == SliceIntent::MutateContract {
+            // Mutation gates advance only on verification evidence bound to the exact
+            // bytes on disk; a no-change proposal is the explicit validated no-op.
+            let chk = self.checkpoints.get(&idx).ok_or_else(|| {
+                anyhow!(
+                    "UNVERIFIED_MUTATION_GATE: Gate {} is in a mutation corridor but has no \
+                    verified proposal. Propose the gate's current content first \
+                    (an unchanged-content proposal counts as a verified no-op).",
+                    idx
+                )
+            })?;
+            let proposed = chk.proposed_content.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "UNVERIFIED_MUTATION_GATE: Gate {} has a checkpoint without a verified proposal.",
+                    idx
+                )
+            })?;
+            let current =
+                std::fs::read_to_string(self.workspace_root.join(&chk.file_path)).map_err(|e| {
+                    anyhow!(
+                        "STALE_VERIFICATION_EVIDENCE: Gate {} file {} cannot be read ({}); \
+                        re-propose its current content before advancing.",
+                        idx,
+                        chk.file_path,
+                        e
+                    )
+                })?;
+            if current != proposed {
+                bail!(
+                    "STALE_VERIFICATION_EVIDENCE: Gate {} file {} changed on disk after its \
+                    proposal was verified. Re-propose the current content so verification \
+                    covers the bytes being locked in.",
+                    idx,
+                    chk.file_path
+                );
+            }
         }
 
         if let Some(chk) = self.checkpoints.get(&idx) {
