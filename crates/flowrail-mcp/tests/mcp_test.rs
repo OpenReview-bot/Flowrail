@@ -1,5 +1,6 @@
 use flowrail_core::graph::{CodebaseGraph, NodeRole, SemanticNode};
 use flowrail_mcp::tools::CorridorMcpEngine;
+use flowrail_ts_bridge::scip_loader::ScipGraphBuilder;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -639,4 +640,232 @@ fn test_propose_edit_dry_run_targeted_edits_diff_and_diagnostics_scope() {
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+
+fn two_gate_graph() -> CodebaseGraph {
+    // Mirrors a SCIP-loaded graph: alpha calls beta within the same file.
+    let mut graph = CodebaseGraph::new();
+    let alpha = graph.upsert_node(SemanticNode {
+        symbol_id: "src/flow.ts#alpha".to_string(),
+        display_name: "alpha".to_string(),
+        file_path: "src/flow.ts".to_string(),
+        byte_range: (0, 52),
+        line_range: (1, 3),
+        role: NodeRole::EntryGate,
+        signature_hash: "h_alpha".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+    let beta = graph.upsert_node(SemanticNode {
+        symbol_id: "src/flow.ts#beta".to_string(),
+        display_name: "beta".to_string(),
+        file_path: "src/flow.ts".to_string(),
+        byte_range: (54, 105),
+        line_range: (5, 7),
+        role: NodeRole::BusinessLogic,
+        signature_hash: "h_beta".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+    graph.add_edge(
+        alpha,
+        beta,
+        flowrail_core::graph::SemanticEdge {
+            kind: flowrail_core::graph::EdgeKind::Calls,
+            call_site_line: 2,
+            is_dynamic_trace: false,
+            confidence: flowrail_core::graph::EdgeConfidence::Extracted,
+        },
+    );
+    graph
+}
+
+const FLOW_V1: &str = "export function alpha(): number {\n    return beta();\n}\n\nexport function beta(): number {\n    return 1;\n}\n";
+
+fn flow_v2_shifted() -> String {
+    // 30 filler lines inserted above beta; gamma appended. beta moves 5 -> 36.
+    let mut s = String::from("export function alpha(): number {\n    return beta();\n}\n\n");
+    for i in 0..30 {
+        s.push_str(&format!("// filler {}\n", i));
+    }
+    s.push_str("\nexport function beta(): number {\n    return 1;\n}\n\nexport function gamma(): number {\n    return 2;\n}\n");
+    s
+}
+
+fn find_symbol_line_start(engine: &mut CorridorMcpEngine, query: &str) -> Option<u64> {
+    let res = engine
+        .dispatch_tool("corridor_find_symbols", &json!({ "query": query }))
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&res).unwrap();
+    parsed["symbols"]
+        .as_array()
+        .and_then(|syms| {
+            syms.iter()
+                .find(|s| s["display_name"] == query)
+        })
+        .and_then(|s| s["line_range"][0].as_u64())
+}
+
+#[test]
+fn test_external_edit_refreshes_symbol_ranges_and_membership() {
+    let guard = TempDirGuard::new("flowrail_mcp_external_refresh");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    let abs_path = temp_dir.join("src/flow.ts");
+    fs::write(&abs_path, FLOW_V1).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+
+    assert_eq!(find_symbol_line_start(&mut engine, "beta"), Some(5));
+
+    // External change: no engine call writes this file.
+    fs::write(&abs_path, flow_v2_shifted()).unwrap();
+
+    assert_eq!(
+        find_symbol_line_start(&mut engine, "beta"),
+        Some(36),
+        "moved symbol must report its current line range after an external edit"
+    );
+    assert_eq!(
+        find_symbol_line_start(&mut engine, "gamma"),
+        Some(40),
+        "externally added symbol must become searchable"
+    );
+
+    // External removal: beta disappears entirely.
+    fs::write(
+        &abs_path,
+        "export function alpha(): number {\n    return 0;\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        find_symbol_line_start(&mut engine, "beta"),
+        None,
+        "externally removed symbol must not be served from the stale graph"
+    );
+}
+
+#[test]
+fn test_propose_edit_refreshes_later_gate_ranges() {
+    let guard = TempDirGuard::new("flowrail_mcp_edit_refresh");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    let abs_path = temp_dir.join("src/flow.ts");
+    fs::write(&abs_path, FLOW_V1).unwrap();
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), two_gate_graph(), false);
+
+    let open_res = engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": "src/flow.ts#alpha",
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+    let open_json: Value = serde_json::from_str(&open_res).unwrap();
+    assert_eq!(
+        open_json["gates_count"].as_u64(),
+        Some(2),
+        "corridor must contain alpha and beta gates: {}",
+        open_res
+    );
+
+    // Accepted edit at Gate 0 inserts 30 lines above beta in the same file.
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": flow_v2_shifted()
+            }),
+        )
+        .unwrap();
+
+    engine
+        .dispatch_tool("corridor_advance_gate", &json!({}))
+        .unwrap();
+
+    let inspect_res = engine
+        .dispatch_tool("corridor_inspect_gate", &json!({ "gate_index": 1 }))
+        .unwrap();
+    let inspect_json: Value = serde_json::from_str(&inspect_res).unwrap();
+    assert_eq!(
+        inspect_json["line_range"][0].as_u64(),
+        Some(36),
+        "gate 1 range must reflect the accepted edit, got: {}",
+        inspect_res
+    );
+    assert!(
+        inspect_json["code_slice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("export function beta"),
+        "gate 1 slice must read beta's current source, got: {}",
+        inspect_res
+    );
+}
+
+#[test]
+fn test_removed_gate_symbol_reports_stale_plan() {
+    let guard = TempDirGuard::new("flowrail_mcp_stale_plan");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    let abs_path = temp_dir.join("src/flow.ts");
+    fs::write(&abs_path, FLOW_V1).unwrap();
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), two_gate_graph(), false);
+
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": "src/flow.ts#alpha",
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+
+    // External edit removes beta, a symbol the active plan depends on.
+    fs::write(
+        &abs_path,
+        "export function alpha(): number {\n    return 0;\n}\n",
+    )
+    .unwrap();
+
+    let inspect = engine.dispatch_tool("corridor_inspect_gate", &json!({ "gate_index": 0 }));
+    assert!(
+        inspect.is_err(),
+        "inspect must not serve a clean verdict from a stale plan"
+    );
+    assert!(
+        inspect.err().unwrap().to_string().contains("STALE_PLAN"),
+        "inspect error must report the stale plan explicitly"
+    );
+
+    let propose = engine.dispatch_tool(
+        "corridor_propose_edit",
+        &json!({
+            "gate_index": 0,
+            "new_file_content": "export function alpha(): number {\n    return 9;\n}\n"
+        }),
+    );
+    assert!(
+        propose.is_err() && propose.err().unwrap().to_string().contains("STALE_PLAN"),
+        "propose_edit must refuse to plan a mutation on a stale plan"
+    );
+
+    // Rollback is the recovery path and must stay available on a stale plan.
+    let rollback = engine.dispatch_tool(
+        "corridor_abort_or_rollback",
+        &json!({ "to_gate_index": 0 }),
+    );
+    assert!(
+        rollback.is_ok(),
+        "rollback must remain available on a stale plan: {:?}",
+        rollback.err()
+    );
 }

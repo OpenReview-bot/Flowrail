@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use flowrail_core::artifact::{AiEnrichment, FlowrailArtifact};
 use flowrail_core::frecency::FrecencyStore;
 use flowrail_core::git::GitStatusResolver;
-use flowrail_core::graph::{CodebaseGraph, NodeRole};
+use flowrail_core::graph::{CodebaseGraph, NodeRole, SemanticNode};
 use flowrail_core::grep::{CorridorGrep, GrepScope};
 use flowrail_core::pruning::PruningConfig;
 use flowrail_core::search::FuzzySearchEngine;
@@ -10,11 +10,12 @@ use flowrail_core::slicer::{CorridorSlicer, GateStatus, SliceIntent};
 use flowrail_core::state::CorridorSession;
 use flowrail_ts_bridge::ast_slicer::TsAstSlicer;
 use flowrail_ts_bridge::scip_loader::ScipGraphBuilder;
+use flowrail_ts_bridge::tsconfig::TsConfigResolver;
 use flowrail_ts_bridge::verifier::TsGateVerifier;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct CorridorMcpEngine {
     pub workspace_root: PathBuf,
@@ -23,12 +24,15 @@ pub struct CorridorMcpEngine {
     pub run_tsc_on_advance: bool,
     pub git_resolver: GitStatusResolver,
     pub frecency: FrecencyStore,
+    file_fingerprints: HashMap<String, u64>,
+    session_stale: bool,
 }
 
 impl CorridorMcpEngine {
     pub fn new(workspace_root: PathBuf, graph: CodebaseGraph, run_tsc_on_advance: bool) -> Self {
         let git_resolver = GitStatusResolver::new(workspace_root.clone());
         let frecency = FrecencyStore::new();
+        let file_fingerprints = Self::scan_source_fingerprints(&workspace_root);
         Self {
             workspace_root,
             graph,
@@ -36,7 +40,109 @@ impl CorridorMcpEngine {
             run_tsc_on_advance,
             git_resolver,
             frecency,
+            file_fingerprints,
+            session_stale: false,
         }
+    }
+
+    fn scan_source_fingerprints(workspace_root: &Path) -> HashMap<String, u64> {
+        let mut fingerprints = HashMap::new();
+        let mut files = Vec::new();
+        if ScipGraphBuilder::collect_ts_files(workspace_root, &mut files).is_ok() {
+            for file in files {
+                if let Ok(content) = fs::read(&file) {
+                    let raw_rel = file.strip_prefix(workspace_root).unwrap_or(&file);
+                    let rel = TsConfigResolver::normalize_path(raw_rel)
+                        .to_string_lossy()
+                        .to_string();
+                    fingerprints.insert(rel, Self::fingerprint_bytes(&content));
+                }
+            }
+        }
+        fingerprints
+    }
+
+    fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+        // FNV-1a: change detection only, not a security hash.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// The graph is a snapshot taken at startup; re-parse any source file whose
+    /// content changed since (accepted edits or external writes) so searches,
+    /// inspections and plans never serve coordinates from an older revision.
+    fn refresh_graph_if_sources_changed(&mut self) {
+        let current = Self::scan_source_fingerprints(&self.workspace_root);
+        if current == self.file_fingerprints {
+            return;
+        }
+
+        for rel in self.file_fingerprints.keys() {
+            if !current.contains_key(rel) {
+                let doomed: Vec<String> = self
+                    .graph
+                    .graph
+                    .node_weights()
+                    .filter(|n| n.file_path == *rel)
+                    .map(|n| n.symbol_id.clone())
+                    .collect();
+                for symbol_id in doomed {
+                    self.graph.remove_node_by_symbol(&symbol_id);
+                }
+            }
+        }
+        for (rel, fingerprint) in &current {
+            if self.file_fingerprints.get(rel) != Some(fingerprint) {
+                let abs_path = self.workspace_root.join(rel);
+                let _ = ScipGraphBuilder::update_file_in_graph(
+                    &mut self.graph,
+                    &self.workspace_root,
+                    &abs_path,
+                );
+            }
+        }
+        self.file_fingerprints = current;
+        self.git_resolver.invalidate();
+        self.resync_session_plan();
+    }
+
+    fn resync_session_plan(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            self.session_stale = false;
+            return;
+        };
+        let mut fresh_nodes: Vec<Option<SemanticNode>> = Vec::with_capacity(session.plan.gates.len());
+        let mut stale = false;
+        for gate in &session.plan.gates {
+            match self.graph.get_node_by_symbol(&gate.node.symbol_id) {
+                Some(node) => fresh_nodes.push(Some(node.clone())),
+                None => {
+                    fresh_nodes.push(None);
+                    stale = true;
+                }
+            }
+        }
+        if let Some(session) = self.session.as_mut() {
+            for (gate, fresh) in session.plan.gates.iter_mut().zip(fresh_nodes) {
+                if let Some(node) = fresh {
+                    gate.node = node;
+                }
+            }
+        }
+        self.session_stale = stale;
+    }
+
+    fn ensure_session_fresh(&self) -> Result<()> {
+        if self.session_stale {
+            return Err(anyhow!(
+                "STALE_PLAN: A symbol in the active corridor no longer exists in the refreshed graph. Re-open the corridor with corridor_open before inspecting or editing."
+            ));
+        }
+        Ok(())
     }
 
     pub fn list_tool_definitions() -> Value {
@@ -327,6 +433,7 @@ impl CorridorMcpEngine {
     }
 
     pub fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<String> {
+        self.refresh_graph_if_sources_changed();
         match name {
             "corridor_discover_entrypoints" | "flowrail_discover_entrypoints" => {
                 self.tool_discover_entrypoints(args)
@@ -650,6 +757,7 @@ impl CorridorMcpEngine {
         let built_at_commit = session.built_at_commit.clone();
         let pruned_count = session.plan.pruned_nodes.len();
         self.session = Some(session);
+        self.session_stale = false;
 
         let state_file = self.workspace_root.join(".corridor/active_session.json");
         let _ = self.session.as_ref().unwrap().save_to_disk(&state_file);
@@ -675,6 +783,7 @@ impl CorridorMcpEngine {
     }
 
     fn tool_inspect_gate(&self, args: &Value) -> Result<String> {
+        self.ensure_session_fresh()?;
         let session = self
             .session
             .as_ref()
@@ -747,6 +856,7 @@ impl CorridorMcpEngine {
     }
 
     fn tool_propose_edit(&mut self, args: &Value) -> Result<String> {
+        self.ensure_session_fresh()?;
         let session = self
             .session
             .as_mut()
@@ -930,6 +1040,7 @@ impl CorridorMcpEngine {
     }
 
     fn tool_advance_gate(&mut self) -> Result<String> {
+        self.ensure_session_fresh()?;
         let session = self
             .session
             .as_mut()
@@ -995,6 +1106,7 @@ impl CorridorMcpEngine {
     }
 
     fn tool_export_artifact(&self, args: &Value) -> Result<String> {
+        self.ensure_session_fresh()?;
         let session = self.session.as_ref().ok_or_else(|| {
             anyhow!("No active corridor session to export artifact. Call corridor_open first.")
         })?;
@@ -1021,6 +1133,7 @@ impl CorridorMcpEngine {
     }
 
     fn tool_enrich_artifact(&mut self, args: &Value) -> Result<String> {
+        self.ensure_session_fresh()?;
         let session = self.session.as_ref().ok_or_else(|| {
             anyhow!("No active corridor session to enrich. Call corridor_open first.")
         })?;
