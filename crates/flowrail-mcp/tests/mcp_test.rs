@@ -315,6 +315,101 @@ fn test_rollback_newly_created_file_deletes_file() {
 }
 
 #[test]
+fn test_rollback_forward_target_rejected_via_mcp() {
+    let guard = TempDirGuard::new("flowrail_mcp_forward_rollback");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let files = ["src/gate0.ts", "src/gate1.ts", "src/gate2.ts"];
+    for (i, f) in files.iter().enumerate() {
+        fs::write(temp_dir.join(f), format!("export const g{} = 'original';\n", i)).unwrap();
+    }
+
+    let mut graph = CodebaseGraph::new();
+    let mut prev_idx = None;
+    for (i, f) in files.iter().enumerate() {
+        let idx = graph.upsert_node(SemanticNode {
+            symbol_id: format!("{}#g{}", f, i),
+            display_name: format!("g{}", i),
+            file_path: f.to_string(),
+            byte_range: (0, 30),
+            line_range: (1, 2),
+            role: if i == 0 {
+                NodeRole::EntryGate
+            } else {
+                NodeRole::BusinessLogic
+            },
+            signature_hash: format!("h{}", i),
+            mutates_domain_state: false,
+            is_exported: true,
+        });
+        if let Some(p) = prev_idx {
+            graph.add_edge(
+                p,
+                idx,
+                flowrail_core::graph::SemanticEdge {
+                    kind: flowrail_core::graph::EdgeKind::Calls,
+                    call_site_line: 1,
+                    is_dynamic_trace: false,
+                    confidence: flowrail_core::graph::EdgeConfidence::Extracted,
+                },
+            );
+        }
+        prev_idx = Some(idx);
+    }
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": "src/gate0.ts#g0",
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+
+    // Forward rollback to gate 2 from gate 0 must be rejected and change nothing.
+    let res = engine.dispatch_tool(
+        "corridor_abort_or_rollback",
+        &json!({ "to_gate_index": 2 }),
+    );
+    assert!(res.is_err(), "Forward rollback via MCP must be rejected");
+    let err_str = res.err().unwrap().to_string();
+    assert!(
+        err_str.contains("FORWARD_ROLLBACK"),
+        "Error must cite FORWARD_ROLLBACK: {}",
+        err_str
+    );
+
+    // One step forward is still forward.
+    let res = engine.dispatch_tool(
+        "corridor_abort_or_rollback",
+        &json!({ "to_gate_index": 1 }),
+    );
+    assert!(res.is_err(), "Rollback one gate forward must be rejected");
+
+    // Session is intact: gate 0 is still active and a current-target rollback works.
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export const g0 = 'edited';\n"
+            }),
+        )
+        .unwrap();
+    let rb_res = engine
+        .dispatch_tool("corridor_abort_or_rollback", &json!({ "to_gate_index": 0 }))
+        .unwrap();
+    assert!(rb_res.contains("rolled_back_to_gate\": 0"));
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("src/gate0.ts")).unwrap(),
+        "export const g0 = 'original';\n"
+    );
+}
+
+#[test]
 fn test_mcp_artifact_export_and_enrichment() {
     let guard = TempDirGuard::new("flowrail_mcp_art");
     let temp_dir = guard.path().to_path_buf();

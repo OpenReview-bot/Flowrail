@@ -162,3 +162,143 @@ fn test_state_machine_contagion_barrier_and_rollback() {
     assert_eq!(session.plan.gates[0].status, GateStatus::Unlocked);
     assert_eq!(session.phase, SessionPhase::ActiveGate(0));
 }
+
+fn make_gate(idx: usize, file: &str, symbol: &str, status: GateStatus) -> CorridorGate {
+    CorridorGate {
+        gate_index: idx,
+        status,
+        node: SemanticNode {
+            symbol_id: format!("{}#{}", file, symbol),
+            display_name: symbol.to_string(),
+            file_path: file.to_string(),
+            byte_range: (0, 30),
+            line_range: (1, 2),
+            role: NodeRole::BusinessLogic,
+            signature_hash: format!("h{}", idx),
+            mutates_domain_state: false,
+            is_exported: true,
+        },
+        upstream_contracts: Vec::new(),
+        downstream_in_corridor: Vec::new(),
+        blast_radius: BlastRadiusReport::safe_internal(),
+    }
+}
+
+fn three_gate_session(temp_dir: &std::path::Path) -> CorridorSession {
+    let plan = CorridorPlan {
+        corridor_id: "cor_rollback_49".to_string(),
+        intent: SliceIntent::MutateContract,
+        entry_gate_symbol: "entry".to_string(),
+        target_mutation_symbol: None,
+        gates: vec![
+            make_gate(0, "src/a.ts", "a", GateStatus::Unlocked),
+            make_gate(1, "src/b.ts", "b", GateStatus::Locked),
+            make_gate(2, "src/c.ts", "c", GateStatus::Locked),
+        ],
+        pruned_nodes: Vec::new(),
+    };
+    CorridorSession::new(plan, temp_dir.to_path_buf())
+}
+
+#[test]
+fn test_rollback_forward_target_rejected_without_state_change() {
+    let guard = TempDirGuard::new("flowrail_state_forward_rollback");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    let original_a = "export const a = 'original';\n";
+    fs::write(temp_dir.join("src/a.ts"), original_a).unwrap();
+    fs::write(temp_dir.join("src/b.ts"), "export const b = 'original';\n").unwrap();
+    fs::write(temp_dir.join("src/c.ts"), "export const c = 'original';\n").unwrap();
+
+    let mut session = three_gate_session(&temp_dir);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+
+    // Forward rollback from gate 0 to gate 2 must be rejected: gates 0 and 1
+    // were never proposed or verified, so rollback must not mark them Verified.
+    let result = session.rollback_to_gate(2);
+    assert!(result.is_err(), "Forward rollback target must be rejected");
+    let err_msg = result.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("FORWARD_ROLLBACK"),
+        "Error must cite FORWARD_ROLLBACK: {}",
+        err_msg
+    );
+
+    // No state may change on a rejected forward rollback.
+    assert_eq!(session.plan.gates[0].status, GateStatus::Unlocked);
+    assert_eq!(session.plan.gates[1].status, GateStatus::Locked);
+    assert_eq!(session.plan.gates[2].status, GateStatus::Locked);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+    assert!(session.checkpoints.is_empty());
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("src/a.ts")).unwrap(),
+        original_a
+    );
+
+    // One step forward is still forward.
+    assert!(session.rollback_to_gate(1).is_err());
+    assert_eq!(session.plan.gates[0].status, GateStatus::Unlocked);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+
+    // Out-of-bounds targets stay rejected.
+    assert!(session.rollback_to_gate(3).is_err());
+}
+
+#[test]
+fn test_rollback_current_and_backward_targets_restore_checkpoints() {
+    let guard = TempDirGuard::new("flowrail_state_backward_rollback");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    let original_a = "export const a = 'original';\n";
+    let original_b = "export const b = 'original';\n";
+    fs::write(temp_dir.join("src/a.ts"), original_a).unwrap();
+    fs::write(temp_dir.join("src/b.ts"), original_b).unwrap();
+    fs::write(temp_dir.join("src/c.ts"), "export const c = 'original';\n").unwrap();
+
+    let mut session = three_gate_session(&temp_dir);
+
+    // Legitimately reach gate 1: propose + advance gate 0 (hash unchanged, no contagion).
+    session
+        .propose_gate_edit(0, "src/a.ts", "export const a = 'edited';\n", "h0", false)
+        .expect("Propose edit at gate 0 should succeed");
+    session.advance_gate().expect("Advance gate 0 should succeed");
+    assert_eq!(session.phase, SessionPhase::ActiveGate(1));
+    assert_eq!(session.plan.gates[0].status, GateStatus::Verified);
+
+    // Even with gate 0 verified, gate 2 is beyond the reached frontier.
+    assert!(session.rollback_to_gate(2).is_err());
+    assert_eq!(session.plan.gates[0].status, GateStatus::Verified);
+    assert_eq!(session.plan.gates[1].status, GateStatus::Unlocked);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(1));
+
+    // Current target: propose at gate 1, then roll back to gate 1 to retry it.
+    session
+        .propose_gate_edit(1, "src/b.ts", "export const b = 'edited';\n", "h1", false)
+        .expect("Propose edit at gate 1 should succeed");
+    let restored = session
+        .rollback_to_gate(1)
+        .expect("Rollback to the current gate should succeed");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("src/b.ts")).unwrap(),
+        original_b
+    );
+    assert_eq!(session.plan.gates[0].status, GateStatus::Verified);
+    assert_eq!(session.plan.gates[1].status, GateStatus::Unlocked);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(1));
+    assert!(session.checkpoints.contains_key(&0));
+    assert!(!session.checkpoints.contains_key(&1));
+
+    // Backward target: roll back to gate 0, restoring its checkpointed file.
+    let restored = session
+        .rollback_to_gate(0)
+        .expect("Backward rollback should succeed");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("src/a.ts")).unwrap(),
+        original_a
+    );
+    assert_eq!(session.plan.gates[0].status, GateStatus::Unlocked);
+    assert_eq!(session.plan.gates[1].status, GateStatus::Locked);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+}

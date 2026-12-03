@@ -306,6 +306,25 @@ impl CorridorSession {
             bail!("Invalid target gate index {} for rollback", target_gate);
         }
 
+        // Rollback only restores an already-reached gate; a forward target would
+        // mark gates Verified that were never proposed or verified.
+        let reached_gate = match &self.phase {
+            SessionPhase::ActiveGate(idx) => *idx,
+            SessionPhase::BlockedAtGate { gate_index, .. } => *gate_index,
+            SessionPhase::Completed => self.plan.gates.len() - 1,
+            SessionPhase::Idle => {
+                bail!("No active corridor session. Call corridor_open first.")
+            }
+        };
+        if target_gate > reached_gate {
+            bail!(
+                "FORWARD_ROLLBACK_REJECTED: Gate {} has not been reached yet (current gate is {}). \
+                Rollback can only restore an already-reached gate.",
+                target_gate,
+                reached_gate
+            );
+        }
+
         let mut restored_files = Vec::new();
         let mut indices_to_revert: Vec<usize> = self
             .checkpoints
