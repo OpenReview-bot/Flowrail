@@ -422,11 +422,10 @@ impl ScipGraphBuilder {
             Ok(rd) => rd,
             Err(_) => return Ok(()),
         };
-        for entry in read_dir {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+        // Sorted traversal: read_dir order is filesystem-dependent.
+        let mut entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.path());
+        for entry in entries {
             let path = entry.path();
             if path.is_dir() {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();

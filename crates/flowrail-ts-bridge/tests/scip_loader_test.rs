@@ -121,3 +121,33 @@ fn test_scip_parameter_symbol_filter() {
         "src/send-ledger.ts#SendLedger.accepted"
     ));
 }
+
+#[test]
+fn test_collect_ts_files_returns_sorted_order() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_collect_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("sub")).unwrap();
+
+    // Deliberately non-alphabetical creation order; traversal must not depend on it.
+    fs::write(temp_dir.join("zeta.ts"), "export {};\n").unwrap();
+    fs::write(temp_dir.join("sub/beta.ts"), "export {};\n").unwrap();
+    fs::write(temp_dir.join("alpha.ts"), "export {};\n").unwrap();
+    fs::write(temp_dir.join("mid.tsx"), "export {};\n").unwrap();
+
+    let mut files = Vec::new();
+    ScipGraphBuilder::collect_ts_files(&temp_dir, &mut files).unwrap();
+
+    let rel: Vec<String> = files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&temp_dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(rel, ["alpha.ts", "mid.tsx", "sub/beta.ts", "zeta.ts"]);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
