@@ -7,6 +7,11 @@ pub struct ExportedSymbolContract {
     pub kind: ContractKind,
     pub normalized_signature: String,
     pub signature_hash: String,
+    /// Fingerprint of the return expressions a function's return type is inferred from.
+    /// `Some` only when the return type is unannotated, so inference completeness is
+    /// explicit instead of treating missing semantic evidence as compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_return_evidence: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +74,10 @@ impl ContractHasher {
             hasher.update(b":");
             let compact = Self::normalize_signature_tokens(&item.normalized_signature);
             hasher.update(compact.as_bytes());
+            if let Some(evidence) = &item.inferred_return_evidence {
+                hasher.update(b"#inferred:");
+                hasher.update(evidence.as_bytes());
+            }
             hasher.update(b";");
         }
         hasher.finalize().to_hex().to_string()
@@ -76,12 +85,15 @@ impl ContractHasher {
 
     fn index_surface_contracts(
         contracts: &[ExportedSymbolContract],
-    ) -> HashMap<&String, (String, ContractKind)> {
+    ) -> HashMap<&String, (String, ContractKind, Option<String>)> {
         contracts
             .iter()
             .map(|c| {
                 let compact = Self::normalize_signature_tokens(&c.normalized_signature);
-                (&c.symbol_name, (compact, c.kind))
+                (
+                    &c.symbol_name,
+                    (compact, c.kind, c.inferred_return_evidence.clone()),
+                )
             })
             .collect()
     }
@@ -101,14 +113,21 @@ impl ContractHasher {
         let before_map = Self::index_surface_contracts(before);
         let after_map = Self::index_surface_contracts(after);
 
-        for (name, (sig_b, kind_b)) in &before_map {
-            if let Some((sig_a, kind_a)) = after_map.get(name) {
-                if sig_b != sig_a || kind_b != kind_a {
+        for (name, (sig_b, kind_b, evidence_b)) in &before_map {
+            if let Some((sig_a, kind_a, evidence_a)) = after_map.get(name) {
+                if sig_b != sig_a || kind_b != kind_a || evidence_b != evidence_a {
                     modified.push((*name).clone());
                     if let Some(reason) =
                         Self::classify_symbol_change(name, *kind_b, sig_b, *kind_a, sig_a)
                     {
                         breaking_reasons.push(reason);
+                    }
+                    // An inferred return type cannot be verified from the header alone, so changed return evidence is conservatively breaking.
+                    if evidence_b != evidence_a && evidence_a.is_some() {
+                        breaking_reasons.push(format!(
+                            "Function '{}' return type is inferred; its return evidence changed and compatibility cannot be verified from the signature alone",
+                            name
+                        ));
                     }
                 }
             } else {

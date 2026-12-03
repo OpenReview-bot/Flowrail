@@ -144,3 +144,163 @@ fn test_ast_slicer_extracts_method_level_line_ranges() {
     assert_eq!(rejected.line_range, (9, 11));
     assert!(accepted.line_range.1 < cls.line_range.1);
 }
+
+#[test]
+fn test_inferred_return_type_change_is_breaking() {
+    let ts_before = "export function f() { return 1; }";
+    let ts_after = "export function f() { return \"x\"; }";
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(
+        diff.is_mutated,
+        "Changing an inferred return from number to string must mutate the contract"
+    );
+    assert!(
+        diff.is_breaking,
+        "Inferred number-to-string return change must not be silently cleared as compatible"
+    );
+    assert_eq!(
+        diff.delta_kind,
+        flowrail_core::contract::ContractDeltaKind::Breaking
+    );
+    assert!(diff.modified_symbols.contains(&"f".to_string()));
+}
+
+#[test]
+fn test_async_inferred_return_type_change_is_breaking() {
+    let ts_before = "export async function f() { return 1; }";
+    let ts_after = "export async function f() { return \"x\"; }";
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Async inferred return change (Promise<number> to Promise<string>) must be breaking"
+    );
+}
+
+#[test]
+fn test_inferred_return_conditional_branch_change_is_breaking() {
+    let ts_before = "export function f(flag: boolean) { if (flag) { return 1; } return 0; }";
+    let ts_after = "export function f(flag: boolean) { if (flag) { return 1; } return \"x\"; }";
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "A return inside a conditional branch is part of the inferred return evidence"
+    );
+}
+
+#[test]
+fn test_inferred_return_internal_change_stays_cosmetic() {
+    let ts_before = "export function f() { return 1; }";
+    let ts_after = "export function f() { const tag = \"f\"; return 1; }";
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(
+        !diff.is_mutated,
+        "A body edit that cannot affect the inferred return must stay cosmetic"
+    );
+    assert!(!diff.is_breaking);
+    assert_eq!(
+        diff.delta_kind,
+        flowrail_core::contract::ContractDeltaKind::Cosmetic
+    );
+}
+
+#[test]
+fn test_nested_function_returns_do_not_leak_into_inferred_evidence() {
+    let ts_before = "export function f() { const g = () => { return \"x\"; }; return 1; }";
+    let ts_after = "export function f() { const g = () => { return 2; }; return 1; }";
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(
+        !diff.is_mutated,
+        "Returns of a nested non-exported function are not the exported function's return evidence"
+    );
+    assert!(!diff.is_breaking);
+}
+
+#[test]
+fn test_inferred_return_evidence_metadata_is_explicit() {
+    let path = Path::new("test.ts");
+
+    let inferred =
+        TsAstSlicer::extract_exported_contracts(path, "export function f() { return 1; }")
+            .unwrap();
+    assert_eq!(inferred.len(), 1);
+    assert!(
+        inferred[0].inferred_return_evidence.is_some(),
+        "Unannotated exported function must carry explicit inference metadata"
+    );
+
+    let annotated = TsAstSlicer::extract_exported_contracts(
+        path,
+        "export function f(): number { return 1; }",
+    )
+    .unwrap();
+    assert!(
+        annotated[0].inferred_return_evidence.is_none(),
+        "Annotated return is fully declared by the signature and needs no inference metadata"
+    );
+
+    // Formatting inside a return expression does not change the fingerprint.
+    let reformatted = TsAstSlicer::extract_exported_contracts(
+        path,
+        "export function f() { return {vat:1}; }",
+    )
+    .unwrap();
+    let original = TsAstSlicer::extract_exported_contracts(
+        path,
+        "export function f() { return { vat: 1 }; }",
+    )
+    .unwrap();
+    assert_eq!(
+        original[0].inferred_return_evidence, reformatted[0].inferred_return_evidence,
+        "Return-evidence fingerprint must be formatting-invariant"
+    );
+}
+
+#[test]
+fn test_annotated_return_body_change_stays_cosmetic() {
+    let ts_before = "export function f(): number { return 1; }";
+    let ts_after = "export function f(): number { return 2; }";
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(
+        !diff.is_mutated,
+        "Body edit under an unchanged explicit return annotation must stay cosmetic"
+    );
+    assert!(!diff.is_breaking);
+}
