@@ -1,4 +1,4 @@
-use crate::ast_slicer::{ExtractedImport, TsAstSlicer};
+use crate::ast_slicer::{ExtractedImport, ReferenceUse, TsAstSlicer};
 use crate::tsconfig::TsConfigResolver;
 use anyhow::{Context, Result};
 use flowrail_core::graph::{
@@ -349,6 +349,72 @@ impl ScipGraphBuilder {
                         }
                     }
                 }
+            }
+        }
+
+        // Pass 3: Connect same-file call and type dependencies from semantically
+        // resolved references, which neither the import pass nor the cross-file
+        // fallback above can discover.
+        for (rel_path, nodes) in &file_symbols_map {
+            let file_path = workspace_root.join(rel_path);
+            let source_text = fs::read_to_string(&file_path).unwrap_or_default();
+            let references = TsAstSlicer::extract_same_file_references(&file_path, &source_text)
+                .unwrap_or_default();
+            if references.is_empty() {
+                continue;
+            }
+
+            // Repeated references collapse into one edge at the earliest site.
+            let mut best: HashMap<(&str, &str, EdgeKind), usize> = HashMap::new();
+            for reference in &references {
+                let Some(target) = nodes.iter().find(|n| n.display_name == reference.target_name)
+                else {
+                    continue;
+                };
+                // Attribute the reference to the innermost declaration containing it.
+                let Some(caller) = nodes
+                    .iter()
+                    .filter(|n| {
+                        reference.byte_offset >= n.byte_range.0
+                            && reference.byte_offset < n.byte_range.1
+                    })
+                    .min_by_key(|n| n.byte_range.1 - n.byte_range.0)
+                else {
+                    continue;
+                };
+                if caller.symbol_id == target.symbol_id {
+                    continue;
+                }
+
+                let kind = if reference.reference_use == ReferenceUse::Type
+                    || target.role == NodeRole::ContractDefinition
+                {
+                    EdgeKind::ReferencesType
+                } else if target.mutates_domain_state {
+                    EdgeKind::MutatesState
+                } else {
+                    EdgeKind::Calls
+                };
+
+                let entry = best
+                    .entry((&caller.symbol_id, &target.symbol_id, kind))
+                    .or_insert(reference.line);
+                *entry = (*entry).min(reference.line);
+            }
+
+            let mut edges: Vec<_> = best.into_iter().collect();
+            edges.sort_by(|a, b| (a.0.0, a.0.1, a.1).cmp(&(b.0.0, b.0.1, b.1)));
+            for ((from, to, kind), line) in edges {
+                graph.add_edge_by_symbols(
+                    from,
+                    to,
+                    SemanticEdge {
+                        kind,
+                        call_site_line: line,
+                        is_dynamic_trace: false,
+                        confidence: EdgeConfidence::Extracted,
+                    },
+                );
             }
         }
 
