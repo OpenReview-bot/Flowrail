@@ -12,34 +12,51 @@ Configures and links Flowrail across:
 import os
 import sys
 import json
+import shutil
 from pathlib import Path
 
-def link_safe(src: Path, dest: Path, label: str):
+def _backup_path(dest: Path) -> Path:
+    backup = dest.with_name(dest.name + ".flowrail-backup")
+    n = 1
+    while backup.is_symlink() or backup.exists():
+        backup = dest.with_name(f"{dest.name}.flowrail-backup-{n}")
+        n += 1
+    return backup
+
+def link_safe(src: Path, dest: Path, label: str, replace: bool = False):
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink() and dest.resolve() == src.resolve():
+            print(f"  [ALREADY LINKED] {label}: {dest}")
+            return
         if dest.is_symlink() or dest.exists():
-            if dest.is_symlink() and dest.resolve() == src.resolve():
-                print(f"  [ALREADY LINKED] {label}: {dest}")
+            # A same-named destination is not necessarily ours; never destroy it unasked.
+            if not replace:
+                print(f"  [SKIP] {label}: {dest} already exists and is not a Flowrail link; leaving it untouched (rerun with --force to replace it, with backup)")
                 return
-            if dest.is_symlink() or dest.is_file():
-                dest.unlink()
-            elif dest.is_dir():
-                import shutil
-                shutil.rmtree(dest)
+            backup = _backup_path(dest)
+            shutil.move(str(dest), str(backup))
+            try:
+                dest.symlink_to(src)
+            except Exception:
+                shutil.move(str(backup), str(dest))
+                raise
+            print(f"  [OK] Linked {label}: {dest} -> {src} (previous content backed up to {backup})")
+            return
         dest.symlink_to(src)
         print(f"  [OK] Linked {label}: {dest} -> {src}")
     except Exception as e:
         print(f"  [WARN] Failed to link {label} ({dest}): {e}", file=sys.stderr)
 
-def install_skills(source_skills_dir: Path, target_skills_dir: Path, harness_name: str):
+def install_skills(source_skills_dir: Path, target_skills_dir: Path, harness_name: str, replace: bool = False):
     if not source_skills_dir.exists():
         return
     for item in source_skills_dir.iterdir():
         if item.is_dir() and (item / "SKILL.md").exists():
             dest = target_skills_dir / item.name
-            link_safe(item, dest, f"{harness_name} skill ({item.name})")
+            link_safe(item, dest, f"{harness_name} skill ({item.name})", replace=replace)
 
-def setup_claude(root_dir: Path):
+def setup_claude(root_dir: Path, replace: bool = False):
     home = Path.home()
     claude_dir = home / ".claude"
     claude_json_path = home / ".claude.json"
@@ -48,8 +65,8 @@ def setup_claude(root_dir: Path):
     if claude_dir.exists():
         plugins_dir = claude_dir / "plugins"
         skills_dir = claude_dir / "skills"
-        link_safe(root_dir, plugins_dir / "flowrail", "Claude Plugin")
-        install_skills(root_dir / "skills", skills_dir, "Claude")
+        link_safe(root_dir, plugins_dir / "flowrail", "Claude Plugin", replace=replace)
+        install_skills(root_dir / "skills", skills_dir, "Claude", replace=replace)
     else:
         print("  ~/.claude directory not present, skipping skills symlink.")
 
@@ -69,15 +86,15 @@ def setup_claude(root_dir: Path):
         except Exception as e:
             print(f"  [WARN] Could not update {claude_json_path}: {e}", file=sys.stderr)
 
-def setup_codex(root_dir: Path):
+def setup_codex(root_dir: Path, replace: bool = False):
     home = Path.home()
     codex_dir = home / ".codex"
     print("\n--- [2/5] Configuring OpenAI Codex ---")
     if codex_dir.exists():
         plugins_dir = codex_dir / "plugins"
         skills_dir = codex_dir / "skills"
-        link_safe(root_dir, plugins_dir / "flowrail", "Codex Plugin")
-        install_skills(root_dir / "skills", skills_dir, "Codex")
+        link_safe(root_dir, plugins_dir / "flowrail", "Codex Plugin", replace=replace)
+        install_skills(root_dir / "skills", skills_dir, "Codex", replace=replace)
 
         config_toml = codex_dir / "config.toml"
         if config_toml.exists():
@@ -95,7 +112,7 @@ def setup_codex(root_dir: Path):
             else:
                 print(f"  [ALREADY REGISTERED] flowrail in {config_toml}")
 
-def setup_opencode(root_dir: Path):
+def setup_opencode(root_dir: Path, replace: bool = False):
     home = Path.home()
     opencode_json_path = home / ".opencode.json"
     print("\n--- [3/5] Configuring OpenCode ---")
@@ -119,31 +136,32 @@ def setup_opencode(root_dir: Path):
     except Exception as e:
         print(f"  [WARN] Could not update {opencode_json_path}: {e}", file=sys.stderr)
 
-def setup_antigravity(root_dir: Path):
+def setup_antigravity(root_dir: Path, replace: bool = False):
     home = Path.home()
     gemini_dir = home / ".gemini"
     print("\n--- [4/5] Configuring Antigravity & Gemini CLI ---")
     if gemini_dir.exists():
         plugins_dir = gemini_dir / "config" / "plugins"
         skills_dir = gemini_dir / "config" / "skills"
-        link_safe(root_dir, plugins_dir / "flowrail", "Antigravity Plugin")
-        install_skills(root_dir / "skills", skills_dir, "Antigravity")
+        link_safe(root_dir, plugins_dir / "flowrail", "Antigravity Plugin", replace=replace)
+        install_skills(root_dir / "skills", skills_dir, "Antigravity", replace=replace)
 
-def setup_universal_agents(root_dir: Path):
+def setup_universal_agents(root_dir: Path, replace: bool = False):
     home = Path.home()
     agents_dir = home / ".agents"
     print("\n--- [5/5] Configuring Universal Agent Kernel ---")
     skills_dir = agents_dir / "skills"
-    install_skills(root_dir / "skills", skills_dir, "Agent Kernel")
+    install_skills(root_dir / "skills", skills_dir, "Agent Kernel", replace=replace)
 
 def main():
     root_dir = Path(__file__).resolve().parent.parent
+    replace = "--force" in sys.argv[1:]
     print(f"Flowrail Multi-Harness Installer Root: {root_dir}")
-    setup_claude(root_dir)
-    setup_codex(root_dir)
-    setup_opencode(root_dir)
-    setup_antigravity(root_dir)
-    setup_universal_agents(root_dir)
+    setup_claude(root_dir, replace=replace)
+    setup_codex(root_dir, replace=replace)
+    setup_opencode(root_dir, replace=replace)
+    setup_antigravity(root_dir, replace=replace)
+    setup_universal_agents(root_dir, replace=replace)
     print("\nAll agent harnesses configured successfully!")
 
 if __name__ == "__main__":
