@@ -12,6 +12,8 @@ pub enum GitFileStatus {
     Modified,
     Staged,
     Untracked,
+    Conflicted,
+    TypeChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,15 +30,44 @@ impl GitFileStatus {
             GitFileStatus::Modified => "[GIT:MODIFIED]",
             GitFileStatus::Staged => "[GIT:STAGED]",
             GitFileStatus::Untracked => "[GIT:UNTRACKED]",
+            GitFileStatus::Conflicted => "[GIT:CONFLICTED]",
+            GitFileStatus::TypeChanged => "[GIT:TYPECHANGED]",
         }
     }
 
     pub fn priority_score(&self) -> f64 {
         match self {
+            GitFileStatus::Conflicted => 250.0,
             GitFileStatus::Staged => 200.0,
+            GitFileStatus::TypeChanged => 175.0,
             GitFileStatus::Modified => 150.0,
             GitFileStatus::Untracked => 100.0,
             GitFileStatus::Clean => 0.0,
+        }
+    }
+
+    pub fn from_status_flags(flags: Status) -> Self {
+        // Conflict and type-change outrank content states so they never fall through to Clean.
+        if flags.contains(Status::CONFLICTED) {
+            GitFileStatus::Conflicted
+        } else if flags.contains(Status::INDEX_TYPECHANGE) || flags.contains(Status::WT_TYPECHANGE)
+        {
+            GitFileStatus::TypeChanged
+        } else if flags.contains(Status::INDEX_NEW)
+            || flags.contains(Status::INDEX_MODIFIED)
+            || flags.contains(Status::INDEX_DELETED)
+            || flags.contains(Status::INDEX_RENAMED)
+        {
+            GitFileStatus::Staged
+        } else if flags.contains(Status::WT_MODIFIED)
+            || flags.contains(Status::WT_DELETED)
+            || flags.contains(Status::WT_RENAMED)
+        {
+            GitFileStatus::Modified
+        } else if flags.contains(Status::WT_NEW) {
+            GitFileStatus::Untracked
+        } else {
+            GitFileStatus::Clean
         }
     }
 }
@@ -132,22 +163,7 @@ impl GitStatusResolver {
             if let Some(path_str) = entry.path() {
                 let status_flags = entry.status();
 
-                let status = if status_flags.contains(Status::INDEX_NEW)
-                    || status_flags.contains(Status::INDEX_MODIFIED)
-                    || status_flags.contains(Status::INDEX_DELETED)
-                    || status_flags.contains(Status::INDEX_RENAMED)
-                {
-                    GitFileStatus::Staged
-                } else if status_flags.contains(Status::WT_MODIFIED)
-                    || status_flags.contains(Status::WT_DELETED)
-                    || status_flags.contains(Status::WT_RENAMED)
-                {
-                    GitFileStatus::Modified
-                } else if status_flags.contains(Status::WT_NEW) {
-                    GitFileStatus::Untracked
-                } else {
-                    GitFileStatus::Clean
-                };
+                let status = GitFileStatus::from_status_flags(status_flags);
 
                 let full_path = workdir.join(path_str);
                 let rel_to_workspace = match full_path.strip_prefix(workspace_root) {
@@ -286,5 +302,68 @@ impl GitStatusResolver {
 
         results.sort_by_key(|a| std::cmp::Reverse(a.co_change_count));
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_common_flags_unchanged() {
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::CURRENT),
+            GitFileStatus::Clean
+        );
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::INDEX_NEW),
+            GitFileStatus::Staged
+        );
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::INDEX_MODIFIED | Status::WT_MODIFIED),
+            GitFileStatus::Staged
+        );
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::WT_MODIFIED),
+            GitFileStatus::Modified
+        );
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::WT_DELETED),
+            GitFileStatus::Modified
+        );
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::WT_NEW),
+            GitFileStatus::Untracked
+        );
+    }
+
+    #[test]
+    fn test_classify_conflicted_never_clean() {
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::CONFLICTED),
+            GitFileStatus::Conflicted
+        );
+        // Conflict outranks content states in mixed flags
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::CONFLICTED | Status::WT_MODIFIED),
+            GitFileStatus::Conflicted
+        );
+    }
+
+    #[test]
+    fn test_classify_typechange_never_clean() {
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::INDEX_TYPECHANGE),
+            GitFileStatus::TypeChanged
+        );
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::WT_TYPECHANGE),
+            GitFileStatus::TypeChanged
+        );
+        // Type-change representation outranks the staged bucket for mixed index flags
+        assert_eq!(
+            GitFileStatus::from_status_flags(Status::INDEX_TYPECHANGE | Status::INDEX_MODIFIED),
+            GitFileStatus::TypeChanged
+        );
     }
 }

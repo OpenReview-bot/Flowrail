@@ -197,3 +197,89 @@ fn test_git_co_change_coupling_discovery() {
     assert_eq!(coupled[0].co_change_count, 2);
     assert_eq!(coupled[0].confidence_percentage, 100);
 }
+
+#[test]
+fn test_git_resolver_merge_conflict_is_not_clean() {
+    let guard = TempDirGuard::new("flowrail_merge_conflict_test");
+    let root = guard.path();
+
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .expect("git failed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Tester"]);
+    run(&["config", "user.email", "test@flowrail.dev"]);
+
+    std::fs::write(root.join("shared.ts"), "line\n").unwrap();
+    run(&["add", "shared.ts"]);
+    run(&["commit", "-m", "base"]);
+
+    let base_branch = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(root)
+            .args(["branch", "--show-current"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    run(&["checkout", "-b", "feature"]);
+    std::fs::write(root.join("shared.ts"), "feature\n").unwrap();
+    run(&["commit", "-am", "feature change"]);
+
+    run(&["checkout", &base_branch]);
+    std::fs::write(root.join("shared.ts"), "main\n").unwrap();
+    run(&["commit", "-am", "main change"]);
+
+    let merge = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["merge", "feature"])
+        .status()
+        .expect("git merge failed to run");
+    assert!(!merge.success(), "merge of feature should conflict");
+
+    let resolver = GitStatusResolver::new(root.to_path_buf());
+    let status = resolver.get_file_status("shared.ts");
+    assert_eq!(status, GitFileStatus::Conflicted);
+}
+
+#[test]
+fn test_git_resolver_typechange_is_not_clean() {
+    let guard = TempDirGuard::new("flowrail_typechange_test");
+    let root = guard.path();
+
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .expect("git failed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Tester"]);
+    run(&["config", "user.email", "test@flowrail.dev"]);
+
+    std::fs::write(root.join("target.ts"), "target").unwrap();
+    std::fs::write(root.join("link.ts"), "regular file").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "base"]);
+
+    // Replace the tracked regular file with a symlink: a worktree typechange
+    std::fs::remove_file(root.join("link.ts")).unwrap();
+    std::os::unix::fs::symlink("target.ts", root.join("link.ts")).unwrap();
+
+    let resolver = GitStatusResolver::new(root.to_path_buf());
+    let status = resolver.get_file_status("link.ts");
+    assert_eq!(status, GitFileStatus::TypeChanged);
+}
