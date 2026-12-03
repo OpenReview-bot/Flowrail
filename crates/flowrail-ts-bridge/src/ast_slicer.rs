@@ -463,7 +463,7 @@ fn extract_class_contract(
     let name = id.name.to_string();
     let raw_slice = &source_text[cls.span.start as usize..cls.span.end as usize];
     let hash = blake3::hash(raw_slice.as_bytes()).to_hex().to_string();
-    let class_surface = extract_class_public_surface(cls, &name, source_text);
+    let class_surface = extract_class_public_surface(cls, source_text);
 
     Some(ExportedSymbolContract {
         symbol_name: name,
@@ -473,18 +473,16 @@ fn extract_class_contract(
     })
 }
 
-fn extract_class_public_surface(
-    cls: &oxc_ast::ast::Class,
-    class_name: &str,
-    source_text: &str,
-) -> String {
+fn extract_class_public_surface(cls: &oxc_ast::ast::Class, source_text: &str) -> String {
     let mut member_sigs = Vec::new();
     for elem in &cls.body.body {
         if let Some(sig) = extract_class_element_signature(elem, source_text) {
             member_sigs.push(sig);
         }
     }
-    format!("class {} {{ {} }}", class_name, member_sigs.join("; "))
+    // Heritage belongs to identity: a base swap can silently drop inherited public members.
+    let header = &source_text[cls.span.start as usize..cls.body.span.start as usize];
+    format!("{} {{ {} }}", header.trim(), member_sigs.join("; "))
 }
 
 fn extract_class_element_signature(
