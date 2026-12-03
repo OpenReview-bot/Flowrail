@@ -363,6 +363,82 @@ fn test_artifact_disk_persistence() {
 }
 
 #[test]
+fn test_distinct_plans_persist_separately() {
+    // Same corridor, entry and intent; different gate content, as a different
+    // max_depth produces. Both artifacts are created back-to-back (same second).
+    let plan_shallow = make_dummy_plan();
+    let mut plan_deep = make_dummy_plan();
+    let mut extra_gate = plan_deep.gates[1].clone();
+    extra_gate.gate_index = 2;
+    extra_gate.node.symbol_id = "src/shipping.ts#ShippingCalculator".to_string();
+    extra_gate.node.display_name = "ShippingCalculator".to_string();
+    extra_gate.node.file_path = "src/shipping.ts".to_string();
+    extra_gate.node.signature_hash = "hash_shipping".to_string();
+    plan_deep.gates.push(extra_gate);
+
+    let workspace = PathBuf::from("/fake/workspace");
+    let art_shallow = FlowrailArtifact::from_plan(&plan_shallow, &workspace, None);
+    let art_deep = FlowrailArtifact::from_plan(&plan_deep, &workspace, None);
+    assert_ne!(
+        art_shallow.artifact_id, art_deep.artifact_id,
+        "distinct plan content must not share an artifact ID"
+    );
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_art_collision_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let path_shallow = art_shallow.save_to_dir(&temp_dir).expect("Save shallow");
+    let path_deep = art_deep.save_to_dir(&temp_dir).expect("Save deep");
+    assert_ne!(path_shallow, path_deep);
+    assert!(path_shallow.exists());
+    assert!(path_deep.exists());
+
+    // Readback: the first snapshot must survive the second save intact.
+    let parsed_shallow: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path_shallow).expect("Read shallow"))
+            .expect("Parse shallow");
+    assert_eq!(parsed_shallow["deterministic"]["total_gates"], 2);
+    let parsed_deep: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path_deep).expect("Read deep"))
+            .expect("Parse deep");
+    assert_eq!(parsed_deep["deterministic"]["total_gates"], 3);
+
+    // latest.json remains a stable pointer to the most recent save.
+    let parsed_latest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(temp_dir.join("latest.json")).expect("Read latest"))
+            .expect("Parse latest");
+    assert_eq!(parsed_latest["artifact_id"], art_deep.artifact_id);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_identical_plan_content_shares_artifact_id() {
+    // Defined behavior: identical plan content is content-addressed to the same
+    // ID, so re-saving refreshes the same file instead of duplicating evidence.
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let first = FlowrailArtifact::from_plan(&plan, &workspace, None);
+    let second = FlowrailArtifact::from_plan(&plan, &workspace, None);
+    assert_eq!(first.artifact_id, second.artifact_id);
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_art_identical_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let path_first = first.save_to_dir(&temp_dir).expect("Save first");
+    let path_second = second.save_to_dir(&temp_dir).expect("Save second");
+    assert_eq!(path_first, path_second);
+    let plan_files = fs::read_dir(&temp_dir)
+        .expect("List artifact dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("art-plan-"))
+        .count();
+    assert_eq!(plan_files, 1);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn test_artifact_generation_from_session_active_and_blocked() {
     let plan = make_dummy_plan();
     let temp_dir = std::env::temp_dir().join(format!("flowrail_sess_test_{}", std::process::id()));
