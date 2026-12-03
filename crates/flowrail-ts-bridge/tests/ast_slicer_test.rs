@@ -106,6 +106,74 @@ export class TaxCalculator {
 }
 
 #[test]
+fn test_extract_exported_contracts_retains_overload_set() {
+    let ts_before = r#"
+export function load(value: string): string;
+export function load(value: number): string;
+export function load(value: unknown): string {
+    return String(value);
+}
+"#;
+    let ts_after_removed = r#"
+export function load(value: number): string;
+export function load(value: unknown): string {
+    return String(value);
+}
+"#;
+
+    let path = Path::new("test.ts");
+    let contracts =
+        TsAstSlicer::extract_exported_contracts(path, ts_before).expect("Should extract contracts");
+    let load_contracts: Vec<_> = contracts
+        .iter()
+        .filter(|c| c.symbol_name == "load")
+        .collect();
+    assert_eq!(
+        load_contracts.len(),
+        2,
+        "Both public overloads must be retained, got: {:?}",
+        load_contracts
+            .iter()
+            .map(|c| &c.normalized_signature)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        load_contracts
+            .iter()
+            .any(|c| c.normalized_signature.contains("value: string")),
+        "String overload must be present"
+    );
+    assert!(
+        load_contracts
+            .iter()
+            .any(|c| c.normalized_signature.contains("value: number")),
+        "Number overload must be present"
+    );
+    assert!(
+        load_contracts
+            .iter()
+            .all(|c| !c.normalized_signature.contains("unknown")),
+        "The implementation signature is not externally visible and must not be a contract"
+    );
+
+    let contracts_after =
+        TsAstSlicer::extract_exported_contracts(path, ts_after_removed).expect("Should extract");
+    let diff = flowrail_core::contract::ContractHasher::diff_surfaces(
+        &contracts,
+        &contracts_after,
+    );
+    assert!(
+        diff.is_breaking,
+        "Removing the string overload must be classified breaking, got: {:?}",
+        diff
+    );
+    assert_eq!(
+        diff.delta_kind,
+        flowrail_core::contract::ContractDeltaKind::Breaking
+    );
+}
+
+#[test]
 fn test_ast_slicer_extracts_method_level_line_ranges() {
     let source = r#"export class SendLedger {
     private count = 0;
