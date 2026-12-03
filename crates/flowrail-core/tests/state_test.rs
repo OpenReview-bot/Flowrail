@@ -162,3 +162,106 @@ fn test_state_machine_contagion_barrier_and_rollback() {
     assert_eq!(session.plan.gates[0].status, GateStatus::Unlocked);
     assert_eq!(session.phase, SessionPhase::ActiveGate(0));
 }
+
+fn two_gate_session(temp_dir: &std::path::Path) -> CorridorSession {
+    let make_gate = |idx: usize, name: &str, status: GateStatus| CorridorGate {
+        gate_index: idx,
+        status,
+        node: SemanticNode {
+            symbol_id: format!("src/{}.ts#{}", name, name),
+            display_name: name.to_string(),
+            file_path: format!("src/{}.ts", name),
+            byte_range: (0, 30),
+            line_range: (1, 2),
+            role: NodeRole::BusinessLogic,
+            signature_hash: format!("h{}", idx),
+            mutates_domain_state: false,
+            is_exported: true,
+        },
+        upstream_contracts: Vec::new(),
+        downstream_in_corridor: Vec::new(),
+        blast_radius: BlastRadiusReport::safe_internal(),
+    };
+    let plan = CorridorPlan {
+        corridor_id: "cor_test_order".to_string(),
+        intent: SliceIntent::MutateContract,
+        entry_gate_symbol: "entry".to_string(),
+        target_mutation_symbol: None,
+        gates: vec![
+            make_gate(0, "gate0", GateStatus::Unlocked),
+            make_gate(1, "gate1", GateStatus::Locked),
+        ],
+        pruned_nodes: Vec::new(),
+    };
+    CorridorSession::new(plan, temp_dir.to_path_buf())
+}
+
+#[test]
+fn test_propose_gate_edit_out_of_order_rejected_before_any_write() {
+    let guard = TempDirGuard::new("flowrail_state_out_of_order");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    let gate1_path = temp_dir.join("src/gate1.ts");
+    let original_gate1 = "export const gate1 = 'original';\n";
+    fs::write(temp_dir.join("src/gate0.ts"), "export const gate0 = 'g0';\n").unwrap();
+    fs::write(&gate1_path, original_gate1).unwrap();
+
+    let mut session = two_gate_session(&temp_dir);
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+
+    let result = session.propose_gate_edit(
+        1,
+        "src/gate1.ts",
+        "export const gate1 = 'mutated';\n",
+        "h1_new",
+        false,
+    );
+    let err = result.expect_err("Out-of-order edit must be rejected");
+    assert!(
+        err.to_string().contains("OUT_OF_ORDER_EDIT"),
+        "Error must cite OUT_OF_ORDER_EDIT: {}",
+        err
+    );
+
+    // Rejection must be side-effect free: bytes, checkpoints and phase unchanged
+    assert_eq!(fs::read_to_string(&gate1_path).unwrap(), original_gate1);
+    assert!(session.checkpoints.is_empty());
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+
+    // Positive control: the active gate still accepts edits afterwards
+    session
+        .propose_gate_edit(
+            0,
+            "src/gate0.ts",
+            "export const gate0 = 'g0v2';\n",
+            "h0_new",
+            false,
+        )
+        .expect("Active gate edit should succeed");
+}
+
+#[test]
+fn test_propose_gate_edit_invalid_index_rejected_without_side_effects() {
+    let guard = TempDirGuard::new("flowrail_state_invalid_index");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    fs::write(temp_dir.join("src/gate0.ts"), "export const gate0 = 'g0';\n").unwrap();
+
+    let mut session = two_gate_session(&temp_dir);
+
+    // Out-of-bounds index whose path lives in a not-yet-existing directory
+    let result = session.propose_gate_edit(
+        99,
+        "src/newdir/file.ts",
+        "export const x = 1;\n",
+        "hx",
+        false,
+    );
+    assert!(result.is_err(), "Invalid gate index must be rejected");
+    assert!(
+        !temp_dir.join("src/newdir").exists(),
+        "Rejected edit must not create directories"
+    );
+    assert!(session.checkpoints.is_empty());
+    assert_eq!(session.phase, SessionPhase::ActiveGate(0));
+}

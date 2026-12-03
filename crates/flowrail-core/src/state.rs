@@ -109,6 +109,22 @@ impl CorridorSession {
         Ok(gate)
     }
 
+    /// Shared gate-edit validation: the target gate must exist and be the active gate.
+    fn validate_gate_edit(&self, gate_index: usize) -> Result<()> {
+        if gate_index >= self.plan.gates.len() {
+            bail!("Gate index {} out of bounds", gate_index);
+        }
+        let active_idx = self.current_gate_index()?;
+        if gate_index != active_idx {
+            bail!(
+                "OUT_OF_ORDER_EDIT: Cannot edit Gate {} while active gate is {}.",
+                gate_index,
+                active_idx
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_proposed_edit(
         &mut self,
@@ -121,14 +137,7 @@ impl CorridorSession {
         diagnostics_errors: Vec<String>,
         acknowledge_blast_radius: bool,
     ) -> Result<()> {
-        let active_idx = self.current_gate_index()?;
-        if gate_index != active_idx {
-            bail!(
-                "OUT_OF_ORDER_EDIT: Cannot edit Gate {} while active gate is {}.",
-                gate_index,
-                active_idx
-            );
-        }
+        self.validate_gate_edit(gate_index)?;
 
         let diagnostics_clean = diagnostics_errors.is_empty();
         let chk = GateCheckpoint {
@@ -185,6 +194,9 @@ impl CorridorSession {
         post_contract_hash: &str,
         acknowledge_blast_radius: bool,
     ) -> Result<()> {
+        // Reject invalid gate order before any snapshot, directory creation or write.
+        self.validate_gate_edit(gate_index)?;
+
         let abs_path = self.workspace_root.join(file_path);
         let (original_content, file_existed_originally) =
             self.get_or_snapshot_file(gate_index, file_path);
