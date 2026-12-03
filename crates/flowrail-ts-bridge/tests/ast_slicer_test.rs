@@ -106,6 +106,30 @@ export class TaxCalculator {
 }
 
 #[test]
+fn test_ast_slicer_distinguishes_static_and_instance_methods() {
+    let source = "export class C {\n    static run(): number { return 1; }\n    run(): string { return \"x\"; }\n}\n";
+    let symbols = flowrail_ts_bridge::ast_slicer::TsAstSlicer::analyze_file(
+        std::path::Path::new("src/c.ts"),
+        source,
+    )
+    .expect("analyze_file should succeed");
+
+    let methods: Vec<_> = symbols.iter().filter(|s| s.name == "C.run").collect();
+    assert_eq!(methods.len(), 2, "both same-name methods must be extracted");
+    let static_method = methods
+        .iter()
+        .find(|s| s.is_static)
+        .expect("one method must be marked static");
+    let instance_method = methods
+        .iter()
+        .find(|s| !s.is_static)
+        .expect("one method must be marked instance");
+    assert_eq!(static_method.line_range, (2, 2));
+    assert_eq!(instance_method.line_range, (3, 3));
+    assert_ne!(static_method.byte_range, instance_method.byte_range);
+}
+
+#[test]
 fn test_ast_slicer_extracts_method_level_line_ranges() {
     let source = r#"export class SendLedger {
     private count = 0;

@@ -110,6 +110,73 @@ export function calculateC(): number { return 30; }
 }
 
 #[test]
+fn test_build_from_directory_distinguishes_static_and_instance_methods() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_static_method_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let code = "export class C {\n    static run(): number { return 1; }\n    run(): string { return \"x\"; }\n}\n";
+    fs::write(temp_dir.join("src/c.ts"), code).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    let instance = graph.get_node_by_symbol("src/c.ts#C.run");
+    let static_method = graph.get_node_by_symbol("src/c.ts#C.static.run");
+    assert!(
+        instance.is_some(),
+        "instance method C.run must exist as its own node"
+    );
+    assert!(
+        static_method.is_some(),
+        "static method C.run must exist as its own node"
+    );
+    assert_eq!(instance.unwrap().line_range, (3, 3));
+    assert_eq!(static_method.unwrap().line_range, (2, 2));
+    assert_eq!(graph.node_count(), 3, "class plus both methods");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_fallback_edges_resolve_static_and_instance_calls_to_correct_member() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_static_edge_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let class_code = "export class C {\n    static run(): number { return 1; }\n    run(): string { return \"x\"; }\n}\n";
+    fs::write(temp_dir.join("src/c.ts"), class_code).unwrap();
+
+    let main_code = "export function callStatic(): number { return C.run(); }\nexport function callInstance(): string { const c = new C(); return c.run(); }\n";
+    fs::write(temp_dir.join("src/main.ts"), main_code).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    let static_idx = graph
+        .get_node_index("src/c.ts#C.static.run")
+        .expect("static method node must exist");
+    let instance_idx = graph
+        .get_node_index("src/c.ts#C.run")
+        .expect("instance method node must exist");
+
+    assert_eq!(
+        graph.in_degree(static_idx),
+        1,
+        "C.run() must resolve to the static member only"
+    );
+    assert_eq!(
+        graph.in_degree(instance_idx),
+        1,
+        "c.run() must resolve to the instance member only"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn test_scip_parameter_symbol_filter() {
     assert!(ScipGraphBuilder::is_parameter_symbol(
         "scip-typescript npm pkg 1.0.0 src/`send-ledger.ts`/SendLedger#accepted().(id)"
