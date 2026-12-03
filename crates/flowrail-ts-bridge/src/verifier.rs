@@ -34,8 +34,25 @@ impl TsGateVerifier {
             return Ok(diagnostics);
         }
 
-        // Tier 2: Incremental tsc check with process timeout
-        let child = match Command::new("npx")
+        // Tier 2: Stage the candidate bytes over the target file so tsc
+        // compiles the exact proposed revision instead of the pre-edit
+        // working tree, then restore the original bytes so verification
+        // stays non-destructive.
+        let original_bytes = std::fs::read(&file_path).ok();
+        let staged = match file_path.parent() {
+            Some(parent) => std::fs::create_dir_all(parent),
+            None => Ok(()),
+        }
+        .and_then(|_| std::fs::write(&file_path, proposed_source));
+        if staged.is_err() {
+            diagnostics.push(format!(
+                "[Type Check Error] Could not stage candidate bytes for {}; full verification did not run.",
+                relative_file_path
+            ));
+            return Ok(diagnostics);
+        }
+
+        let child = Command::new("npx")
             .arg("tsc")
             .arg("--noEmit")
             .arg("--pretty")
@@ -44,22 +61,31 @@ impl TsGateVerifier {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return Ok(diagnostics),
-        };
+            .ok();
 
-        match run_command_with_timeout(child, std::time::Duration::from_secs(10)) {
-            Ok(out) if !out.status.success() => {
-                parse_tsc_diagnostics(&out, relative_file_path, &mut diagnostics);
+        if let Some(child) = child {
+            match run_command_with_timeout(child, std::time::Duration::from_secs(10)) {
+                Ok(out) if !out.status.success() => {
+                    parse_tsc_diagnostics(&out, relative_file_path, &mut diagnostics);
+                }
+                Err(true) => {
+                    diagnostics.push(format!(
+                        "[Type Check Timeout] tsc process exceeded 10s limit on {}",
+                        relative_file_path
+                    ));
+                }
+                _ => {}
             }
-            Err(true) => {
-                diagnostics.push(format!(
-                    "[Type Check Timeout] tsc process exceeded 10s limit on {}",
-                    relative_file_path
-                ));
+        }
+
+        // Restore the pre-edit working tree exactly as verification found it.
+        match &original_bytes {
+            Some(bytes) => {
+                let _ = std::fs::write(&file_path, bytes);
             }
-            _ => {}
+            None => {
+                let _ = std::fs::remove_file(&file_path);
+            }
         }
 
         Ok(diagnostics)
