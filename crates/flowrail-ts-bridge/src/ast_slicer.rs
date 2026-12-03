@@ -1,7 +1,10 @@
 use anyhow::{Result, anyhow};
 use flowrail_core::contract::{ContractHasher, ContractKind, ExportedSymbolContract};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, ImportDeclarationSpecifier, ImportOrExportKind, Statement};
+use oxc_ast::ast::{
+    Class, Declaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
+    ImportDeclarationSpecifier, ImportOrExportKind, Statement,
+};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use std::path::Path;
@@ -12,6 +15,7 @@ pub struct ExtractedTsSymbol {
     pub byte_range: (usize, usize),
     pub line_range: (usize, usize),
     pub is_exported: bool,
+    pub is_default_export: bool,
     pub is_contract: bool,
     pub mutates_state: bool,
     pub signature_hash: String,
@@ -46,6 +50,7 @@ impl TsAstSlicer {
 
         let line_starts = Self::compute_line_starts(source_text);
         let mut symbols = Vec::new();
+        let mut default_export_locals: Vec<String> = Vec::new();
 
         for stmt in &ret.program.body {
             match stmt {
@@ -58,7 +63,22 @@ impl TsAstSlicer {
                             source_text,
                             &line_starts,
                         ));
+                    } else if export_decl.source.is_none() {
+                        // `export { x as default }` binds the module default to local x
+                        for spec in &export_decl.specifiers {
+                            if spec.exported.name() == "default" {
+                                default_export_locals.push(spec.local.name().to_string());
+                            }
+                        }
                     }
+                }
+                Statement::ExportDefaultDeclaration(default_decl) => {
+                    symbols.extend(Self::extract_default_export(
+                        default_decl,
+                        source_text,
+                        &line_starts,
+                        &mut default_export_locals,
+                    ));
                 }
                 _ => {
                     if let Some(decl) = stmt.as_declaration() {
@@ -74,7 +94,137 @@ impl TsAstSlicer {
             }
         }
 
+        // `export default <identifier>` marks an existing declaration as the default export
+        for local in &default_export_locals {
+            if let Some(sym) = symbols.iter_mut().find(|s| &s.name == local) {
+                sym.is_exported = true;
+                sym.is_default_export = true;
+            }
+        }
+
         Ok(symbols)
+    }
+
+    fn extract_default_export(
+        default_decl: &ExportDefaultDeclaration,
+        source_text: &str,
+        line_starts: &[usize],
+        default_export_locals: &mut Vec<String>,
+    ) -> Vec<ExtractedTsSymbol> {
+        let start = default_decl.span.start as usize;
+        let end = default_decl.span.end as usize;
+        let slice = &source_text[start..end.min(source_text.len())];
+        let line_range = (
+            Self::byte_to_line(line_starts, start),
+            Self::byte_to_line(line_starts, end),
+        );
+        let signature_hash = blake3::hash(slice.as_bytes()).to_hex().to_string();
+
+        match &default_decl.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                // Anonymous default functions are addressable only as `default`
+                let name = func
+                    .id
+                    .as_ref()
+                    .map(|id| id.name.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                vec![ExtractedTsSymbol {
+                    name,
+                    byte_range: (start, end),
+                    line_range,
+                    is_exported: true,
+                    is_default_export: true,
+                    is_contract: false,
+                    mutates_state: Self::slice_mutates_state(slice),
+                    signature_hash,
+                }]
+            }
+            ExportDefaultDeclarationKind::ClassDeclaration(cls) => Self::extract_class_symbols(
+                cls,
+                default_decl.span,
+                true,
+                true,
+                source_text,
+                line_starts,
+            ),
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
+                vec![ExtractedTsSymbol {
+                    name: iface.id.name.to_string(),
+                    byte_range: (start, end),
+                    line_range,
+                    is_exported: true,
+                    is_default_export: true,
+                    is_contract: true,
+                    mutates_state: false,
+                    signature_hash,
+                }]
+            }
+            ExportDefaultDeclarationKind::Identifier(ident) => {
+                default_export_locals.push(ident.name.to_string());
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn extract_class_symbols(
+        cls: &Class,
+        outer_span: Span,
+        is_exported: bool,
+        is_default_export: bool,
+        source_text: &str,
+        line_starts: &[usize],
+    ) -> Vec<ExtractedTsSymbol> {
+        let start = outer_span.start as usize;
+        let end = outer_span.end as usize;
+        let slice = &source_text[start..end.min(source_text.len())];
+        let line_range = (
+            Self::byte_to_line(line_starts, start),
+            Self::byte_to_line(line_starts, end),
+        );
+
+        // Anonymous classes are only reachable as the default export
+        let class_name = match &cls.id {
+            Some(id) => id.name.to_string(),
+            None if is_default_export => "default".to_string(),
+            None => return Vec::new(),
+        };
+
+        let mut out = vec![ExtractedTsSymbol {
+            name: class_name.clone(),
+            byte_range: (start, end),
+            line_range,
+            is_exported,
+            is_default_export,
+            is_contract: false,
+            mutates_state: Self::slice_mutates_state(slice),
+            signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
+        }];
+
+        for elem in &cls.body.body {
+            if let oxc_ast::ast::ClassElement::MethodDefinition(method) = elem
+                && let Some(method_name) = method.key.static_name()
+            {
+                let m_start = method.span.start as usize;
+                let m_end = method.span.end as usize;
+                let m_slice = &source_text[m_start..m_end.min(source_text.len())];
+                let m_line_range = (
+                    Self::byte_to_line(line_starts, m_start),
+                    Self::byte_to_line(line_starts, m_end),
+                );
+                out.push(ExtractedTsSymbol {
+                    name: format!("{}.{}", class_name, method_name),
+                    byte_range: (m_start, m_end),
+                    line_range: m_line_range,
+                    is_exported,
+                    is_default_export: false,
+                    is_contract: false,
+                    mutates_state: Self::slice_mutates_state(m_slice),
+                    signature_hash: blake3::hash(m_slice.as_bytes()).to_hex().to_string(),
+                });
+            }
+        }
+        out
     }
 
     /// Extracts all exported contracts from a TypeScript file for before/after mutation comparison.
@@ -256,6 +406,7 @@ impl TsAstSlicer {
                 byte_range: (start, end),
                 line_range,
                 is_exported,
+                is_default_export: false,
                 is_contract: true,
                 mutates_state: false,
                 signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -265,6 +416,7 @@ impl TsAstSlicer {
                 byte_range: (start, end),
                 line_range,
                 is_exported,
+                is_default_export: false,
                 is_contract: true,
                 mutates_state: false,
                 signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -278,50 +430,20 @@ impl TsAstSlicer {
                     byte_range: (start, end),
                     line_range,
                     is_exported,
+                    is_default_export: false,
                     is_contract: false,
                     mutates_state,
                     signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
                 }]
             }
-            Declaration::ClassDeclaration(cls) => {
-                let Some(id) = cls.id.as_ref() else {
-                    return Vec::new();
-                };
-                let class_name = id.name.to_string();
-                let mut out = vec![ExtractedTsSymbol {
-                    name: class_name.clone(),
-                    byte_range: (start, end),
-                    line_range,
-                    is_exported,
-                    is_contract: false,
-                    mutates_state,
-                    signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
-                }];
-
-                for elem in &cls.body.body {
-                    if let oxc_ast::ast::ClassElement::MethodDefinition(method) = elem
-                        && let Some(method_name) = method.key.static_name()
-                    {
-                        let m_start = method.span.start as usize;
-                        let m_end = method.span.end as usize;
-                        let m_slice = &source_text[m_start..m_end.min(source_text.len())];
-                        let m_line_range = (
-                            Self::byte_to_line(line_starts, m_start),
-                            Self::byte_to_line(line_starts, m_end),
-                        );
-                        out.push(ExtractedTsSymbol {
-                            name: format!("{}.{}", class_name, method_name),
-                            byte_range: (m_start, m_end),
-                            line_range: m_line_range,
-                            is_exported,
-                            is_contract: false,
-                            mutates_state: Self::slice_mutates_state(m_slice),
-                            signature_hash: blake3::hash(m_slice.as_bytes()).to_hex().to_string(),
-                        });
-                    }
-                }
-                out
-            }
+            Declaration::ClassDeclaration(cls) => Self::extract_class_symbols(
+                cls,
+                outer_span,
+                is_exported,
+                false,
+                source_text,
+                line_starts,
+            ),
             _ => Vec::new(),
         }
     }

@@ -1,4 +1,4 @@
-use crate::ast_slicer::{ExtractedImport, TsAstSlicer};
+use crate::ast_slicer::{ExtractedImport, ImportSpecifierDetail, TsAstSlicer};
 use crate::tsconfig::TsConfigResolver;
 use anyhow::{Context, Result};
 use flowrail_core::graph::{
@@ -164,6 +164,7 @@ impl ScipGraphBuilder {
         let resolver = TsConfigResolver::load_from_workspace(workspace_root).unwrap_or_default();
         let mut file_symbols_map: HashMap<String, Vec<SemanticNode>> = HashMap::new();
         let mut file_imports_map: HashMap<String, Vec<ExtractedImport>> = HashMap::new();
+        let mut file_default_export_map: HashMap<String, String> = HashMap::new();
 
         // Pass 1: Parse all symbols and imports in every TS file
         for file in &all_ts_files {
@@ -194,6 +195,9 @@ impl ScipGraphBuilder {
                     is_exported: sym.is_exported,
                 };
                 graph.upsert_node(node.clone());
+                if sym.is_default_export {
+                    file_default_export_map.insert(rel_path.clone(), symbol_id);
+                }
                 node_list.push(node);
             }
             file_symbols_map.insert(rel_path.clone(), node_list);
@@ -227,10 +231,26 @@ impl ScipGraphBuilder {
                     };
 
                     for specifier in &import_decl.specifiers {
+                        // Namespace imports bind only the members actually accessed
+                        // through the local name, never every export of the target.
+                        if specifier.imported_name == "*" && specifier.local_name != "*" {
+                            Self::connect_namespace_import(
+                                &mut graph,
+                                nodes,
+                                target_nodes,
+                                specifier,
+                                &source_text,
+                            );
+                            continue;
+                        }
+
                         for target_node in target_nodes {
-                            let is_match = if specifier.imported_name == "*"
-                                || specifier.imported_name == "default"
-                            {
+                            let is_match = if specifier.imported_name == "default" {
+                                // Default imports bind only the module's default export
+                                file_default_export_map.get(&target_rel_str)
+                                    == Some(&target_node.symbol_id)
+                            } else if specifier.imported_name == "*" {
+                                // `export * from ...` re-exports every exported name
                                 target_node.is_exported
                             } else {
                                 target_node.display_name == specifier.imported_name
@@ -253,15 +273,7 @@ impl ScipGraphBuilder {
 
                                 if slice.contains(&specifier.local_name) {
                                     caller_found = true;
-                                    let kind = if specifier.is_type_only
-                                        || target_node.role == NodeRole::ContractDefinition
-                                    {
-                                        EdgeKind::ReferencesType
-                                    } else if target_node.mutates_domain_state {
-                                        EdgeKind::MutatesState
-                                    } else {
-                                        EdgeKind::Calls
-                                    };
+                                    let kind = Self::edge_kind_for(specifier, target_node);
 
                                     graph.add_edge_by_symbols(
                                         &caller_node.symbol_id,
@@ -285,15 +297,7 @@ impl ScipGraphBuilder {
                                     .find(|n| n.is_exported)
                                     .or_else(|| nodes.first())
                             {
-                                let kind = if specifier.is_type_only
-                                    || target_node.role == NodeRole::ContractDefinition
-                                {
-                                    EdgeKind::ReferencesType
-                                } else if target_node.mutates_domain_state {
-                                    EdgeKind::MutatesState
-                                } else {
-                                    EdgeKind::Calls
-                                };
+                                let kind = Self::edge_kind_for(specifier, target_node);
 
                                 graph.add_edge_by_symbols(
                                     &primary_node.symbol_id,
@@ -353,6 +357,166 @@ impl ScipGraphBuilder {
         }
 
         Ok(graph)
+    }
+
+    fn edge_kind_for(specifier: &ImportSpecifierDetail, target_node: &SemanticNode) -> EdgeKind {
+        if specifier.is_type_only || target_node.role == NodeRole::ContractDefinition {
+            EdgeKind::ReferencesType
+        } else if target_node.mutates_domain_state {
+            EdgeKind::MutatesState
+        } else {
+            EdgeKind::Calls
+        }
+    }
+
+    /// Connects a namespace import (`import * as ns`) to the target module: only
+    /// members actually accessed as `ns.<member>` receive a precise edge. A caller
+    /// that uses the namespace value without a resolvable member access (passed
+    /// whole, dynamic index) degrades to ambiguous edges instead of precise ones.
+    fn connect_namespace_import(
+        graph: &mut CodebaseGraph,
+        nodes: &[SemanticNode],
+        target_nodes: &[SemanticNode],
+        specifier: &ImportSpecifierDetail,
+        source_text: &str,
+    ) {
+        let mut resolved_any = false;
+
+        for caller_node in nodes {
+            let slice = if caller_node.byte_range.1 <= source_text.len()
+                && caller_node.byte_range.0 < caller_node.byte_range.1
+            {
+                &source_text[caller_node.byte_range.0..caller_node.byte_range.1]
+            } else {
+                source_text
+            };
+
+            let mut resolved_here = false;
+            for member in Self::namespace_member_accesses(slice, &specifier.local_name) {
+                if let Some(target_node) = target_nodes
+                    .iter()
+                    .find(|n| n.is_exported && n.display_name == member)
+                {
+                    resolved_here = true;
+                    graph.add_edge_by_symbols(
+                        &caller_node.symbol_id,
+                        &target_node.symbol_id,
+                        SemanticEdge {
+                            kind: Self::edge_kind_for(specifier, target_node),
+                            call_site_line: caller_node.line_range.0,
+                            is_dynamic_trace: false,
+                            confidence: EdgeConfidence::Extracted,
+                        },
+                    );
+                }
+            }
+
+            if resolved_here {
+                resolved_any = true;
+            } else if Self::contains_identifier(slice, &specifier.local_name) {
+                for target_node in target_nodes.iter().filter(|n| n.is_exported) {
+                    graph.add_edge_by_symbols(
+                        &caller_node.symbol_id,
+                        &target_node.symbol_id,
+                        SemanticEdge {
+                            kind: Self::edge_kind_for(specifier, target_node),
+                            call_site_line: caller_node.line_range.0,
+                            is_dynamic_trace: false,
+                            confidence: EdgeConfidence::Ambiguous,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Member accesses outside any declaration slice (module-level statements)
+        if !resolved_any
+            && let Some(primary_node) = nodes
+                .iter()
+                .find(|n| n.is_exported)
+                .or_else(|| nodes.first())
+        {
+            for member in Self::namespace_member_accesses(source_text, &specifier.local_name) {
+                if let Some(target_node) = target_nodes
+                    .iter()
+                    .find(|n| n.is_exported && n.display_name == member)
+                {
+                    graph.add_edge_by_symbols(
+                        &primary_node.symbol_id,
+                        &target_node.symbol_id,
+                        SemanticEdge {
+                            kind: Self::edge_kind_for(specifier, target_node),
+                            call_site_line: primary_node.line_range.0,
+                            is_dynamic_trace: false,
+                            confidence: EdgeConfidence::Extracted,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Member names accessed as `<local>.<member>` (or `<local>?.<member>`) in
+    /// `text`, in first-use order without duplicates.
+    fn namespace_member_accesses(text: &str, local_name: &str) -> Vec<String> {
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        let bytes = text.as_bytes();
+        let needle = local_name.as_bytes();
+        let mut members: Vec<String> = Vec::new();
+        if needle.is_empty() {
+            return members;
+        }
+
+        let mut i = 0;
+        while i + needle.len() <= bytes.len() {
+            let boundary_before = i == 0 || !is_ident(bytes[i - 1]);
+            if !boundary_before || &bytes[i..i + needle.len()] != needle {
+                i += 1;
+                continue;
+            }
+            let mut j = i + needle.len();
+            if bytes.get(j) == Some(&b'?') && bytes.get(j + 1) == Some(&b'.') {
+                j += 2;
+            } else if bytes.get(j) == Some(&b'.') {
+                j += 1;
+            } else {
+                i += 1;
+                continue;
+            }
+            let start = j;
+            while j < bytes.len() && is_ident(bytes[j]) {
+                j += 1;
+            }
+            if j > start {
+                let member = text[start..j].to_string();
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+            i = j.max(i + 1);
+        }
+        members
+    }
+
+    fn contains_identifier(text: &str, name: &str) -> bool {
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        let bytes = text.as_bytes();
+        let needle = name.as_bytes();
+        if needle.is_empty() {
+            return false;
+        }
+
+        let mut i = 0;
+        while i + needle.len() <= bytes.len() {
+            if &bytes[i..i + needle.len()] == needle
+                && (i == 0 || !is_ident(bytes[i - 1]))
+                && (i + needle.len() == bytes.len() || !is_ident(bytes[i + needle.len()]))
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Incrementally updates a single file in the CodebaseGraph after a file modification.
