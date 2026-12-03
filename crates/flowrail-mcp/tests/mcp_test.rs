@@ -640,3 +640,76 @@ fn test_propose_edit_dry_run_targeted_edits_diff_and_diagnostics_scope() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_propose_edit_insertion_diff_round_trip_coordinates() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_mcp_insert_diff_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let original = "export function greet(name: string): string {\n    return name;\n}\n";
+    let target_file = temp_dir.join("src/greet.ts");
+    fs::write(&target_file, original).unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    graph.upsert_node(SemanticNode {
+        symbol_id: "src/greet.ts#greet".to_string(),
+        display_name: "greet".to_string(),
+        file_path: "src/greet.ts".to_string(),
+        byte_range: (0, original.len()),
+        line_range: (1, 3),
+        role: NodeRole::EntryGate,
+        signature_hash: "h1".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+    engine
+        .dispatch_tool(
+            "flowrail_open",
+            &json!({
+                "entry_symbol": "src/greet.ts#greet",
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+
+    // Pure insertion of one line after original line 1.
+    let proposed = "export function greet(name: string): string {\n    const prefix = \"hi\";\n    return name;\n}\n";
+    let args = json!({
+        "gate_index": 0,
+        "new_file_content": proposed
+    });
+
+    let mut dry_args = args.clone();
+    dry_args["dry_run"] = json!(true);
+    let dry_res = engine
+        .dispatch_tool("flowrail_propose_edit", &dry_args)
+        .unwrap();
+    let dry_json: Value = serde_json::from_str(&dry_res).unwrap();
+    let dry_diff = dry_json["diff"].as_str().unwrap();
+    assert!(
+        dry_diff.contains("@@ -1,0 +2,1 @@"),
+        "pure insertion must encode the preceding-line count as the old start\ndiff:\n{dry_diff}"
+    );
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        original,
+        "dry_run must not write to disk"
+    );
+
+    let apply_res = engine
+        .dispatch_tool("flowrail_propose_edit", &args)
+        .unwrap();
+    let apply_json: Value = serde_json::from_str(&apply_res).unwrap();
+    assert_eq!(
+        apply_json["diff"].as_str().unwrap(),
+        dry_diff,
+        "dry-run and applied edits must return the same diff for identical input"
+    );
+    assert_eq!(fs::read_to_string(&target_file).unwrap(), proposed);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

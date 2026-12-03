@@ -1079,41 +1079,233 @@ fn compute_unified_diff(file_path: &str, before: &str, after: &str) -> String {
     }
     let before_lines: Vec<&str> = before.lines().collect();
     let after_lines: Vec<&str> = after.lines().collect();
+    // A line's identity includes its trailing newline; only the final line can lack one,
+    // so a final line whose newline status differs is never part of the common affixes.
+    let before_no_newline = !before.is_empty() && !before.ends_with('\n');
+    let after_no_newline = !after.is_empty() && !after.ends_with('\n');
+    let same_line = |b: usize, a: usize| {
+        before_lines[b] == after_lines[a]
+            && (b + 1 < before_lines.len() || !before_no_newline)
+                == (a + 1 < after_lines.len() || !after_no_newline)
+    };
     let mut prefix = 0;
-    while prefix < before_lines.len()
-        && prefix < after_lines.len()
-        && before_lines[prefix] == after_lines[prefix]
-    {
+    while prefix < before_lines.len() && prefix < after_lines.len() && same_line(prefix, prefix) {
         prefix += 1;
     }
     let mut suffix = 0;
     while suffix < before_lines.len().saturating_sub(prefix)
         && suffix < after_lines.len().saturating_sub(prefix)
-        && before_lines[before_lines.len() - 1 - suffix]
-            == after_lines[after_lines.len() - 1 - suffix]
+        && same_line(
+            before_lines.len() - 1 - suffix,
+            after_lines.len() - 1 - suffix,
+        )
     {
         suffix += 1;
     }
     let b_end = before_lines.len().saturating_sub(suffix);
     let a_end = after_lines.len().saturating_sub(suffix);
+    let old_count = b_end.saturating_sub(prefix);
+    let new_count = a_end.saturating_sub(prefix);
+    // Zero-length ranges name the count of preceding lines, not the next line number.
+    let old_start = if old_count == 0 { prefix } else { prefix + 1 };
+    let new_start = if new_count == 0 { prefix } else { prefix + 1 };
     let mut out = format!(
         "--- a/{}\n+++ b/{}\n@@ -{},{} +{},{} @@\n",
-        file_path,
-        file_path,
-        prefix + 1,
-        b_end.saturating_sub(prefix),
-        prefix + 1,
-        a_end.saturating_sub(prefix),
+        file_path, file_path, old_start, old_count, new_start, new_count,
     );
     for line in &before_lines[prefix..b_end] {
         out.push('-');
         out.push_str(line);
         out.push('\n');
     }
+    if old_count > 0 && b_end == before_lines.len() && before_no_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
     for line in &after_lines[prefix..a_end] {
         out.push('+');
         out.push_str(line);
         out.push('\n');
     }
+    if new_count > 0 && a_end == after_lines.len() && after_no_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_unified_diff;
+
+    // Lines of `content` as (text, ends_with_newline); only the final line can lack a newline.
+    fn split_lines(content: &str) -> Vec<(&str, bool)> {
+        let mut lines: Vec<(&str, bool)> = content.lines().map(|l| (l, true)).collect();
+        if !content.is_empty() && !content.ends_with('\n') {
+            if let Some(last) = lines.last_mut() {
+                last.1 = false;
+            }
+        }
+        lines
+    }
+
+    fn parse_range(token: &str) -> (usize, usize) {
+        let mut parts = token[1..].split(',');
+        let start: usize = parts.next().unwrap().parse().unwrap();
+        let count: usize = parts.next().map_or(1, |p| p.parse().unwrap());
+        (start, count)
+    }
+
+    // Regression oracle: apply the emitted single-hunk diff to `before` per unified-diff
+    // semantics (a zero-length range starts at the count of preceding lines) and return
+    // the resulting content, so tests compare applied bytes rather than '+' markers.
+    fn apply_unified_diff(before: &str, diff: &str) -> String {
+        let before_lines = split_lines(before);
+        let mut diff_lines = diff.lines();
+        let header = diff_lines
+            .by_ref()
+            .find(|l| l.starts_with("@@"))
+            .expect("diff must contain a hunk header");
+        let fields: Vec<&str> = header.split(' ').collect();
+        let (old_start, old_count) = parse_range(fields[1]);
+        let (new_start, new_count) = parse_range(fields[2]);
+        let start_idx = if old_count == 0 {
+            old_start
+        } else {
+            old_start - 1
+        };
+        assert_eq!(
+            if new_count == 0 {
+                new_start
+            } else {
+                new_start - 1
+            },
+            start_idx,
+            "old and new ranges must describe the same position"
+        );
+        let mut removed: Vec<&str> = Vec::new();
+        let mut added: Vec<&str> = Vec::new();
+        let mut removed_no_newline = false;
+        let mut added_no_newline = false;
+        let mut last_kind = ' ';
+        for line in diff_lines {
+            if let Some(text) = line.strip_prefix('-') {
+                removed.push(text);
+                last_kind = '-';
+            } else if let Some(text) = line.strip_prefix('+') {
+                added.push(text);
+                last_kind = '+';
+            } else if line.starts_with('\\') {
+                match last_kind {
+                    '-' => removed_no_newline = true,
+                    '+' => added_no_newline = true,
+                    _ => panic!("newline marker without a preceding line"),
+                }
+            } else {
+                panic!("unexpected diff line: {line}");
+            }
+        }
+        assert_eq!(removed.len(), old_count, "removed count must match header");
+        assert_eq!(added.len(), new_count, "added count must match header");
+        for (i, text) in removed.iter().enumerate() {
+            assert_eq!(
+                before_lines[start_idx + i].0,
+                *text,
+                "removed line must match the original at the hunk position"
+            );
+        }
+        if old_count > 0 && start_idx + old_count == before_lines.len() {
+            assert_eq!(
+                removed_no_newline, !before_lines.last().unwrap().1,
+                "newline marker must reflect the original's final line"
+            );
+        }
+        let mut result: Vec<(&str, bool)> = Vec::new();
+        result.extend_from_slice(&before_lines[..start_idx]);
+        for (i, text) in added.iter().enumerate() {
+            let is_last = i + 1 == added.len();
+            result.push((text, !(is_last && added_no_newline)));
+        }
+        result.extend_from_slice(&before_lines[start_idx + old_count..]);
+        let mut out = String::new();
+        for (i, (text, has_newline)) in result.iter().enumerate() {
+            out.push_str(text);
+            if i + 1 < result.len() || *has_newline {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn assert_round_trip(before: &str, after: &str) {
+        let diff = compute_unified_diff("sample.txt", before, after);
+        if before == after {
+            assert!(diff.is_empty(), "identical content must produce no diff");
+            return;
+        }
+        assert_eq!(
+            apply_unified_diff(before, &diff),
+            after,
+            "applying the diff to the original must yield the proposed content\ndiff:\n{diff}"
+        );
+    }
+
+    #[test]
+    fn test_diff_insertion_middle_round_trip() {
+        let diff = compute_unified_diff("sample.txt", "alpha\nbeta\n", "alpha\ninserted\nbeta\n");
+        assert!(
+            diff.contains("@@ -1,0 +2,1 @@"),
+            "insertion after line 1 must use the preceding-line count as old start\ndiff:\n{diff}"
+        );
+        assert_round_trip("alpha\nbeta\n", "alpha\ninserted\nbeta\n");
+    }
+
+    #[test]
+    fn test_diff_insertion_at_start_round_trip() {
+        let diff = compute_unified_diff("sample.txt", "alpha\nbeta\n", "inserted\nalpha\nbeta\n");
+        assert!(
+            diff.contains("@@ -0,0 +1,1 @@"),
+            "insertion at the start must use old start 0\ndiff:\n{diff}"
+        );
+        assert_round_trip("alpha\nbeta\n", "inserted\nalpha\nbeta\n");
+    }
+
+    #[test]
+    fn test_diff_insertion_at_end_round_trip() {
+        assert_round_trip("alpha\nbeta\n", "alpha\nbeta\ninserted\n");
+    }
+
+    #[test]
+    fn test_diff_multi_line_insertion_round_trip() {
+        assert_round_trip("a\nd\n", "a\nb\nc\nd\n");
+    }
+
+    #[test]
+    fn test_diff_deletion_round_trips() {
+        assert_round_trip("alpha\nbeta\ngamma\n", "alpha\ngamma\n");
+        assert_round_trip("alpha\nbeta\n", "beta\n");
+        assert_round_trip("alpha\nbeta\n", "alpha\n");
+        assert_round_trip("a\nb\nc\nd\n", "a\nd\n");
+    }
+
+    #[test]
+    fn test_diff_replacement_round_trip() {
+        assert_round_trip("alpha\nbeta\n", "alpha\nBETA\n");
+        assert_round_trip("alpha\nbeta\n", "ALPHA\nBETA\n");
+    }
+
+    #[test]
+    fn test_diff_empty_file_round_trips() {
+        assert_round_trip("", "alpha\nbeta\n");
+        assert_round_trip("alpha\nbeta\n", "");
+        assert_round_trip("", "");
+    }
+
+    #[test]
+    fn test_diff_trailing_newline_round_trips() {
+        assert_round_trip("alpha\nbeta", "alpha\nbeta\n");
+        assert_round_trip("alpha\nbeta\n", "alpha\nbeta");
+        assert_round_trip("alpha\nbeta", "alpha\ngamma");
+        assert_round_trip("alpha\nbeta\n", "alpha\nbeta\ngamma");
+        assert_round_trip("alpha\nbeta", "alpha\nbeta\ngamma\n");
+        assert_round_trip("alpha", "alpha\nbeta\n");
+    }
 }
