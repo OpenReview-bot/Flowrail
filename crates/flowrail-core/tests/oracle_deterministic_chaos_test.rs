@@ -104,7 +104,7 @@ fn test_oracle_seeded_deterministic_chaos_rollback() {
                 cycle
             );
             // Verify advance is blocked
-            assert!(session.advance_gate().is_err());
+            assert!(session.advance_gate(&graph).is_err());
 
             // Chaos Recovery Action: Rollback gate
             session

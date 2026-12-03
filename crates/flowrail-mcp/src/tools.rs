@@ -935,7 +935,7 @@ impl CorridorMcpEngine {
             .as_mut()
             .ok_or_else(|| anyhow!("No active corridor session."))?;
 
-        let new_phase = session.advance_gate()?;
+        let new_phase = session.advance_gate(&self.graph)?;
         let state_file = self.workspace_root.join(".corridor/active_session.json");
         let _ = session.save_to_disk(&state_file);
 

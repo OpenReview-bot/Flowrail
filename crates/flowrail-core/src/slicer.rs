@@ -362,7 +362,55 @@ impl CorridorSlicer {
         ordered
     }
 
-    fn compute_blast_radius(
+    /// Builds a Locked gate for a graph node with blast radius computed relative
+    /// to `plan_nodes` (the node itself must be in the set). Used for gates that
+    /// enter the plan after slicing, e.g. dynamically appended dependents.
+    pub(crate) fn gate_for_node(
+        graph: &CodebaseGraph,
+        node_idx: NodeIndex,
+        gate_index: usize,
+        plan_nodes: &HashSet<NodeIndex>,
+    ) -> CorridorGate {
+        let node = graph.graph[node_idx].clone();
+        let blast_radius = Self::compute_blast_radius(graph, node_idx, plan_nodes);
+
+        let upstream_contracts = graph
+            .graph
+            .edges_directed(node_idx, Direction::Outgoing)
+            .filter_map(|e| {
+                let target = &graph.graph[e.target()];
+                if target.role == NodeRole::ContractDefinition {
+                    Some(target.symbol_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let downstream_in_corridor = graph
+            .graph
+            .edges_directed(node_idx, Direction::Incoming)
+            .filter_map(|e| {
+                let source_idx = e.source();
+                if plan_nodes.contains(&source_idx) {
+                    Some(graph.graph[source_idx].symbol_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        CorridorGate {
+            gate_index,
+            status: GateStatus::Locked,
+            node,
+            upstream_contracts,
+            downstream_in_corridor,
+            blast_radius,
+        }
+    }
+
+    pub(crate) fn compute_blast_radius(
         graph: &CodebaseGraph,
         node_idx: NodeIndex,
         corridor_gates_set: &HashSet<NodeIndex>,
