@@ -640,3 +640,130 @@ fn test_propose_edit_dry_run_targeted_edits_diff_and_diagnostics_scope() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_open_via_display_name_alias_records_canonical_frecency() {
+    let guard = TempDirGuard::new("flowrail_mcp_alias_frecency");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src/checkout")).unwrap();
+
+    let file_path = "src/checkout/checkout.controller.ts";
+    let abs_path = temp_dir.join(file_path);
+    fs::write(&abs_path, "export class CheckoutController {}\n").unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    let symbol_id = format!("{}#CheckoutController.processCheckout", file_path);
+    graph.upsert_node(SemanticNode {
+        symbol_id: symbol_id.clone(),
+        display_name: "CheckoutController.processCheckout".to_string(),
+        file_path: file_path.to_string(),
+        byte_range: (0, 100),
+        line_range: (1, 5),
+        role: NodeRole::EntryGate,
+        signature_hash: "hash_init".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+
+    // Open through the display-name alias, not the canonical symbol ID
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": "CheckoutController.processCheckout",
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+
+    // Ranking reads by canonical symbol_id, so the open must be recorded there
+    assert!(
+        engine.frecency.get_score(&symbol_id) > 0.0,
+        "alias open must increment the canonical symbol's frecency score"
+    );
+    assert_eq!(
+        engine.frecency.get_score("CheckoutController.processCheckout"),
+        0.0,
+        "frecency must not be recorded under the raw alias string"
+    );
+
+    // The boost must be visible through the search ranking path
+    let find_res = engine
+        .dispatch_tool(
+            "corridor_find_symbols",
+            &json!({ "query": "CheckoutController" }),
+        )
+        .unwrap();
+    let find_json: Value = serde_json::from_str(&find_res).unwrap();
+    assert_eq!(find_json["symbols"][0]["symbol_id"], symbol_id);
+    assert!(
+        find_json["symbols"][0]["frecency_score"]
+            .as_f64()
+            .unwrap()
+            > 0.0,
+        "search hit for the canonical symbol must carry the frecency boost"
+    );
+}
+
+#[test]
+fn test_propose_edit_records_gate_symbol_frecency_not_file_path() {
+    let guard = TempDirGuard::new("flowrail_mcp_edit_frecency");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let file_path = "src/greet.ts";
+    let abs_path = temp_dir.join(file_path);
+    let original = "export function greet(name: string): string {\n    return name;\n}\n";
+    fs::write(&abs_path, original).unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    let symbol_id = "src/greet.ts#greet".to_string();
+    graph.upsert_node(SemanticNode {
+        symbol_id: symbol_id.clone(),
+        display_name: "greet".to_string(),
+        file_path: file_path.to_string(),
+        byte_range: (0, original.len()),
+        line_range: (1, 3),
+        role: NodeRole::EntryGate,
+        signature_hash: "h1".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": symbol_id,
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+
+    let score_after_open = engine.frecency.get_score(&symbol_id);
+    assert!(score_after_open > 0.0);
+
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export function greet(name: string): string {\n    return name.toUpperCase();\n}\n"
+            }),
+        )
+        .unwrap();
+
+    // The edit is an access of the gate's symbol, not of the bare file path
+    assert!(
+        engine.frecency.get_score(&symbol_id) > score_after_open,
+        "edit must increment the gate symbol's frecency score"
+    );
+    assert_eq!(
+        engine.frecency.get_score(file_path),
+        0.0,
+        "frecency must not be recorded under the file path"
+    );
+}
