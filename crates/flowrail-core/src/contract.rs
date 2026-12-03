@@ -223,6 +223,13 @@ impl ContractHasher {
                 // Existing parameters must stay compatible
                 for (i, param_b) in params_b.iter().enumerate() {
                     if let Some(param_a) = params_a.get(i) {
+                        // The optional flag also covers default initializers, so this catches both `x?: T` -> `x: T` and default removal.
+                        if param_b.1 && !param_a.1 {
+                            return Some(format!(
+                                "Function '{}' parameter {} became required",
+                                name, param_b.0
+                            ));
+                        }
                         if param_b.2 != param_a.2 {
                             return Some(format!(
                                 "Function '{}' parameter {} changed type from '{}' to '{}'",
