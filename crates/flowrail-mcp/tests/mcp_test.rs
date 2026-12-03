@@ -541,6 +541,156 @@ fn test_mcp_borrowed_patterns_confidence_detail_level_and_def_first() {
     let _ = fs::remove_dir_all(temp_dir);
 }
 
+fn two_entry_engine(temp_dir: &std::path::Path) -> CorridorMcpEngine {
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    fs::write(
+        temp_dir.join("src/a.ts"),
+        "export function alpha(): string {\n    return 'a';\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        temp_dir.join("src/b.ts"),
+        "export function beta(): string {\n    return 'b';\n}\n",
+    )
+    .unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    for (file, name) in [("src/a.ts", "alpha"), ("src/b.ts", "beta")] {
+        graph.upsert_node(SemanticNode {
+            symbol_id: format!("{}#{}", file, name),
+            display_name: name.to_string(),
+            file_path: file.to_string(),
+            byte_range: (0, 30),
+            line_range: (1, 3),
+            role: NodeRole::EntryGate,
+            signature_hash: format!("h_{}", name),
+            mutates_domain_state: false,
+            is_exported: true,
+        });
+    }
+    CorridorMcpEngine::new(temp_dir.to_path_buf(), graph, false)
+}
+
+#[test]
+fn test_second_open_rejected_while_checkpoints_outstanding() {
+    let guard = TempDirGuard::new("flowrail_mcp_open_conflict");
+    let temp_dir = guard.path().to_path_buf();
+    let mut engine = two_entry_engine(&temp_dir);
+
+    // Open corridor A and apply an edit (checkpoint recorded, file mutated on disk)
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/a.ts#alpha", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export function alpha(): string {\n    return 'a-edited';\n}\n"
+            }),
+        )
+        .unwrap();
+
+    let state_file = temp_dir.join(".corridor/active_session.json");
+    let state_bytes_before = fs::read(&state_file).unwrap();
+    let edited_bytes_before = fs::read(temp_dir.join("src/a.ts")).unwrap();
+
+    // Second open must be rejected while the first session has outstanding checkpoints
+    let res = engine.dispatch_tool(
+        "corridor_open",
+        &json!({ "entry_symbol": "src/b.ts#beta", "intent": "READ_FLOW" }),
+    );
+    assert!(
+        res.is_err(),
+        "Opening a new corridor must not silently discard an active edit session"
+    );
+    assert!(
+        res.err().unwrap().to_string().contains("ACTIVE_SESSION_CONFLICT"),
+        "Rejection must name the active-session conflict"
+    );
+
+    // The rejection leaves the first session's persisted state and edited file untouched
+    assert_eq!(fs::read(&state_file).unwrap(), state_bytes_before);
+    assert_eq!(
+        fs::read(temp_dir.join("src/a.ts")).unwrap(),
+        edited_bytes_before
+    );
+
+    // First session remains recoverable: rollback still restores the original bytes
+    engine
+        .dispatch_tool("corridor_abort_or_rollback", &json!({ "to_gate_index": 0 }))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("src/a.ts")).unwrap(),
+        "export function alpha(): string {\n    return 'a';\n}\n"
+    );
+}
+
+#[test]
+fn test_second_open_allowed_without_outstanding_checkpoints() {
+    let guard = TempDirGuard::new("flowrail_mcp_open_transitions");
+    let temp_dir = guard.path().to_path_buf();
+    let mut engine = two_entry_engine(&temp_dir);
+
+    // Open with no edits recorded: nothing to lose, replacement is allowed
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/a.ts#alpha", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/b.ts#beta", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+
+    // Complete the second session: a completed session may be replaced
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export function beta(): string {\n    return 'b-edited';\n}\n"
+            }),
+        )
+        .unwrap();
+    let adv = engine
+        .dispatch_tool("corridor_advance_gate", &json!({}))
+        .unwrap();
+    assert!(adv.contains("Completed"));
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/a.ts#alpha", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+
+    // Roll the third session fully back: a rolled-back session may be replaced
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export function alpha(): string {\n    return 'a-edited';\n}\n"
+            }),
+        )
+        .unwrap();
+    engine
+        .dispatch_tool("corridor_abort_or_rollback", &json!({ "to_gate_index": 0 }))
+        .unwrap();
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/b.ts#beta", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+}
+
 #[test]
 fn test_propose_edit_dry_run_targeted_edits_diff_and_diagnostics_scope() {
     let temp_dir =
