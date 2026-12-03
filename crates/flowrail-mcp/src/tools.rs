@@ -826,7 +826,7 @@ impl CorridorMcpEngine {
         let contract_diff =
             flowrail_core::contract::ContractHasher::diff_surfaces(&pre_contracts, &post_contracts);
 
-        let diagnostics = TsGateVerifier::verify_gate_edit(
+        let verification = TsGateVerifier::verify_gate_edit(
             &self.workspace_root,
             &rel_path,
             &new_content,
@@ -836,7 +836,10 @@ impl CorridorMcpEngine {
                 self.run_tsc_on_advance
             },
         )?;
-        let typecheck_ran = !dry_run && self.run_tsc_on_advance;
+        let diagnostics = verification.diagnostics;
+        let syntax_clean = verification.syntax_clean;
+        // Report what the compiler actually did, not what configuration requested.
+        let typecheck_ran = verification.typecheck_ran;
         let diagnostics_scope = if typecheck_ran {
             "syntax_and_tsc"
         } else {
@@ -864,7 +867,7 @@ impl CorridorMcpEngine {
                 "impacted_callers": impacted_callers,
                 "pre_contract_hash": pre_hash,
                 "post_contract_hash": post_hash,
-                "syntax_clean": diagnostics.is_empty(),
+                "syntax_clean": syntax_clean,
                 "typecheck_ran": false,
                 "diagnostics_scope": "syntax_only",
                 "diagnostics_clean": diagnostics.is_empty(),
@@ -913,7 +916,7 @@ impl CorridorMcpEngine {
             "impacted_callers": impacted_callers,
             "pre_contract_hash": pre_hash,
             "post_contract_hash": post_hash,
-            "syntax_clean": diagnostics.is_empty(),
+            "syntax_clean": syntax_clean,
             "typecheck_ran": typecheck_ran,
             "diagnostics_scope": diagnostics_scope,
             "diagnostics_clean": diagnostics.is_empty(),
