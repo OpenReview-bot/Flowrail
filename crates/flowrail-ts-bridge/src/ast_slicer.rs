@@ -1,8 +1,12 @@
 use anyhow::{Result, anyhow};
 use flowrail_core::contract::{ContractHasher, ContractKind, ExportedSymbolContract};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, ImportDeclarationSpecifier, ImportOrExportKind, Statement};
+use oxc_ast::AstKind;
+use oxc_ast::ast::{
+    Declaration, ImportDeclarationSpecifier, ImportOrExportKind, MemberExpression, Statement,
+};
 use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use std::path::Path;
 
@@ -30,6 +34,20 @@ pub struct ImportSpecifierDetail {
     pub imported_name: String,
     pub local_name: String,
     pub is_type_only: bool,
+}
+
+/// One identifier occurrence that semantic analysis resolved to an import binding.
+/// Textual mentions (import declarations, comments, string literals) never appear
+/// here, and references to a shadowing local binding resolve to that local instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportReferenceSite {
+    pub local_name: String,
+    pub byte_offset: usize,
+    pub line: usize,
+    pub is_type_reference: bool,
+    /// `Some(name)` when the binding is the object of a static member access
+    /// (`ns.name`), which is how namespace imports reach their target symbol.
+    pub member_name: Option<String>,
 }
 
 pub struct TsAstSlicer;
@@ -231,6 +249,62 @@ impl TsAstSlicer {
         }
 
         Ok(imports)
+    }
+
+    /// Resolves the actual identifier references to every import binding in a file
+    /// via oxc semantic analysis, replacing textual name containment as edge evidence.
+    pub fn extract_import_references(
+        file_path: &Path,
+        source_text: &str,
+    ) -> Result<Vec<ImportReferenceSite>> {
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(file_path)
+            .unwrap_or_default()
+            .with_typescript(true);
+        let ret = Parser::new(&allocator, source_text, source_type).parse();
+        let semantic = SemanticBuilder::new().build(&ret.program).semantic;
+        let line_starts = Self::compute_line_starts(source_text);
+
+        let mut sites = Vec::new();
+        for symbol_id in semantic.symbols().symbol_ids() {
+            let is_import_binding = matches!(
+                semantic.symbol_declaration(symbol_id).kind(),
+                AstKind::ImportSpecifier(_)
+                    | AstKind::ImportDefaultSpecifier(_)
+                    | AstKind::ImportNamespaceSpecifier(_)
+            );
+            if !is_import_binding {
+                continue;
+            }
+
+            let local_name = semantic.symbols().get_name(symbol_id).to_string();
+            for reference in semantic.symbol_references(symbol_id) {
+                let span = semantic.reference_span(reference);
+                let byte_offset = span.start as usize;
+
+                let member_name = match semantic.nodes().parent_node(reference.node_id()) {
+                    Some(parent) => match parent.kind() {
+                        AstKind::MemberExpression(MemberExpression::StaticMemberExpression(
+                            member,
+                        )) if member.object.span() == span => {
+                            Some(member.property.name.to_string())
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+
+                sites.push(ImportReferenceSite {
+                    local_name: local_name.clone(),
+                    byte_offset,
+                    line: Self::byte_to_line(&line_starts, byte_offset),
+                    is_type_reference: reference.is_type(),
+                    member_name,
+                });
+            }
+        }
+
+        Ok(sites)
     }
 
     fn extract_declarations(

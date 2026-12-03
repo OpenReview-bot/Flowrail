@@ -1,4 +1,4 @@
-use crate::ast_slicer::{ExtractedImport, TsAstSlicer};
+use crate::ast_slicer::{ExtractedImport, ImportReferenceSite, TsAstSlicer};
 use crate::tsconfig::TsConfigResolver;
 use anyhow::{Context, Result};
 use flowrail_core::graph::{
@@ -209,6 +209,11 @@ impl ScipGraphBuilder {
             if let Some(import_list) = imports
                 && !import_list.is_empty()
             {
+                // Edge evidence comes from semantically resolved references to the
+                // import bindings, never from textual name containment.
+                let references = TsAstSlicer::extract_import_references(&file_path, &source_text)
+                    .unwrap_or_default();
+
                 for import_decl in import_list {
                     let resolved_target = resolver.resolve_module(
                         workspace_root,
@@ -227,6 +232,16 @@ impl ScipGraphBuilder {
                     };
 
                     for specifier in &import_decl.specifiers {
+                        // Only resolved references to this binding are evidence; an
+                        // unused import produces no sites and therefore no edge.
+                        let sites: Vec<&ImportReferenceSite> = references
+                            .iter()
+                            .filter(|site| site.local_name == specifier.local_name)
+                            .collect();
+                        if sites.is_empty() {
+                            continue;
+                        }
+
                         for target_node in target_nodes {
                             let is_match = if specifier.imported_name == "*"
                                 || specifier.imported_name == "default"
@@ -240,52 +255,51 @@ impl ScipGraphBuilder {
                                 continue;
                             }
 
-                            // Find caller node whose body slice references the local imported name
-                            let mut caller_found = false;
-                            for caller_node in nodes {
-                                let slice = if caller_node.byte_range.1 <= source_text.len()
-                                    && caller_node.byte_range.0 < caller_node.byte_range.1
+                            // Attribute each site to every declaration whose span
+                            // contains it (a method reference is also a reference of
+                            // its enclosing class); module-level sites fall back to
+                            // the primary node. Keep the earliest site per caller.
+                            let mut earliest_by_caller: std::collections::BTreeMap<
+                                &str,
+                                (usize, bool),
+                            > = std::collections::BTreeMap::new();
+                            for site in &sites {
+                                if specifier.imported_name == "*"
+                                    && site.member_name.as_deref()
+                                        != Some(target_node.display_name.as_str())
                                 {
-                                    &source_text[caller_node.byte_range.0..caller_node.byte_range.1]
-                                } else {
-                                    &source_text
-                                };
+                                    continue;
+                                }
 
-                                if slice.contains(&specifier.local_name) {
-                                    caller_found = true;
-                                    let kind = if specifier.is_type_only
-                                        || target_node.role == NodeRole::ContractDefinition
-                                    {
-                                        EdgeKind::ReferencesType
-                                    } else if target_node.mutates_domain_state {
-                                        EdgeKind::MutatesState
-                                    } else {
-                                        EdgeKind::Calls
-                                    };
+                                let mut attributed = false;
+                                for caller in nodes.iter().filter(|n| {
+                                    site.byte_offset >= n.byte_range.0
+                                        && site.byte_offset < n.byte_range.1
+                                }) {
+                                    attributed = true;
+                                    let entry = earliest_by_caller
+                                        .entry(caller.symbol_id.as_str())
+                                        .or_insert((site.line, site.is_type_reference));
+                                    if site.line < entry.0 {
+                                        *entry = (site.line, site.is_type_reference);
+                                    }
+                                }
 
-                                    graph.add_edge_by_symbols(
-                                        &caller_node.symbol_id,
-                                        &target_node.symbol_id,
-                                        SemanticEdge {
-                                            kind,
-                                            call_site_line: caller_node.line_range.0,
-                                            is_dynamic_trace: false,
-                                            confidence: EdgeConfidence::Extracted,
-                                        },
-                                    );
+                                if !attributed
+                                    && let Some(primary) = nodes
+                                        .iter()
+                                        .find(|n| n.is_exported)
+                                        .or_else(|| nodes.first())
+                                {
+                                    earliest_by_caller
+                                        .entry(primary.symbol_id.as_str())
+                                        .or_insert((site.line, site.is_type_reference));
                                 }
                             }
 
-                            // If caller not inside a specific function body (e.g. constructor DI or module level),
-                            // link from primary exported node if present
-                            if !caller_found
-                                && source_text.contains(&specifier.local_name)
-                                && let Some(primary_node) = nodes
-                                    .iter()
-                                    .find(|n| n.is_exported)
-                                    .or_else(|| nodes.first())
-                            {
+                            for (caller_symbol, (site_line, is_type_ref)) in earliest_by_caller {
                                 let kind = if specifier.is_type_only
+                                    || is_type_ref
                                     || target_node.role == NodeRole::ContractDefinition
                                 {
                                     EdgeKind::ReferencesType
@@ -296,11 +310,11 @@ impl ScipGraphBuilder {
                                 };
 
                                 graph.add_edge_by_symbols(
-                                    &primary_node.symbol_id,
+                                    caller_symbol,
                                     &target_node.symbol_id,
                                     SemanticEdge {
                                         kind,
-                                        call_site_line: primary_node.line_range.0,
+                                        call_site_line: site_line,
                                         is_dynamic_trace: false,
                                         confidence: EdgeConfidence::Extracted,
                                     },
