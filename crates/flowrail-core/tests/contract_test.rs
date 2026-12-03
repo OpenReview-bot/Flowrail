@@ -115,6 +115,120 @@ fn test_contract_compatible_function_optional_parameter() {
     );
 }
 
+fn type_alias_contract(sig: &str) -> Vec<ExportedSymbolContract> {
+    vec![ExportedSymbolContract {
+        symbol_name: "Status".to_string(),
+        kind: ContractKind::TypeAlias,
+        normalized_signature: sig.to_string(),
+        signature_hash: "".to_string(),
+    }]
+}
+
+#[test]
+fn test_contract_hasher_string_literal_whitespace_is_semantic() {
+    let hash_a = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = \"a b\";",
+    ));
+    let hash_b = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = \"a  b\";",
+    ));
+    assert_ne!(
+        hash_a, hash_b,
+        "Whitespace inside a string literal is semantic and must change the hash"
+    );
+
+    let diff = ContractHasher::diff_surfaces(
+        &type_alias_contract("export type Status = \"a b\";"),
+        &type_alias_contract("export type Status = \"a  b\";"),
+    );
+    assert!(diff.is_mutated);
+    assert_eq!(diff.modified_symbols, vec!["Status".to_string()]);
+}
+
+#[test]
+fn test_contract_hasher_string_literal_punctuation_is_semantic() {
+    let hash_a = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = \"a;b\";",
+    ));
+    let hash_b = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = \"a ; b\";",
+    ));
+    assert_ne!(
+        hash_a, hash_b,
+        "Punctuation inside a string literal must not be re-spaced by normalization"
+    );
+
+    let hash_c = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = 'a:b';",
+    ));
+    let hash_d = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = 'a : b';",
+    ));
+    assert_ne!(
+        hash_c, hash_d,
+        "Punctuation inside a single-quoted literal must be preserved verbatim"
+    );
+}
+
+#[test]
+fn test_contract_hasher_string_literal_escapes_preserved() {
+    // The escaped quote must not end the literal early: the double space after
+    // it is literal content, so the two signatures are semantically distinct.
+    let hash_a = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = \"a\\\"b c\";",
+    ));
+    let hash_b = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = \"a\\\"b  c\";",
+    ));
+    assert_ne!(
+        hash_a, hash_b,
+        "Escaped quotes must not terminate a string literal during normalization"
+    );
+}
+
+#[test]
+fn test_contract_hasher_template_literal_contents_preserved() {
+    let hash_a = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = `a b`;",
+    ));
+    let hash_b = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = `a  b`;",
+    ));
+    assert_ne!(
+        hash_a, hash_b,
+        "Whitespace inside a template literal is semantic and must change the hash"
+    );
+
+    let hash_c = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = `x ${y} z`;",
+    ));
+    let hash_d = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = `x ${y}  z`;",
+    ));
+    assert_ne!(
+        hash_c, hash_d,
+        "Template literal text around interpolations must be preserved verbatim"
+    );
+}
+
+#[test]
+fn test_contract_hasher_formatting_outside_literals_remains_cosmetic() {
+    let hash_a = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export type Status = \"a b\";",
+    ));
+    let hash_b = ContractHasher::hash_normalized_surface(&type_alias_contract(
+        "export  type  Status  =  \"a b\" ;",
+    ));
+    assert_eq!(
+        hash_a, hash_b,
+        "Formatting-only differences outside literals must stay cosmetic"
+    );
+
+    let normalized =
+        ContractHasher::normalize_signature_tokens("export type Status = \"a  b\";");
+    assert_eq!(normalized, "export type Status = \"a  b\" ;");
+}
+
 #[test]
 fn test_diff_surfaces_punctuation_spacing_invariance() {
     let before = vec![ExportedSymbolContract {
