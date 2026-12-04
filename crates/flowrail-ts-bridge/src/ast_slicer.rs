@@ -461,11 +461,7 @@ fn inferred_return_fingerprint(func: &oxc_ast::ast::Function, source_text: &str)
     blake3::hash(canonical.as_bytes()).to_hex().to_string()
 }
 
-fn collect_return_expressions(
-    stmt: &Statement,
-    source_text: &str,
-    returns: &mut Vec<String>,
-) {
+fn collect_return_expressions(stmt: &Statement, source_text: &str, returns: &mut Vec<String>) {
     match stmt {
         Statement::ReturnStatement(ret) => {
             let expr = ret.argument.as_ref().map_or_else(String::new, |arg| {

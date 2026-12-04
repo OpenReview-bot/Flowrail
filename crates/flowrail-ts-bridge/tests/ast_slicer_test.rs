@@ -252,35 +252,28 @@ fn test_inferred_return_evidence_metadata_is_explicit() {
     let path = Path::new("test.ts");
 
     let inferred =
-        TsAstSlicer::extract_exported_contracts(path, "export function f() { return 1; }")
-            .unwrap();
+        TsAstSlicer::extract_exported_contracts(path, "export function f() { return 1; }").unwrap();
     assert_eq!(inferred.len(), 1);
     assert!(
         inferred[0].inferred_return_evidence.is_some(),
         "Unannotated exported function must carry explicit inference metadata"
     );
 
-    let annotated = TsAstSlicer::extract_exported_contracts(
-        path,
-        "export function f(): number { return 1; }",
-    )
-    .unwrap();
+    let annotated =
+        TsAstSlicer::extract_exported_contracts(path, "export function f(): number { return 1; }")
+            .unwrap();
     assert!(
         annotated[0].inferred_return_evidence.is_none(),
         "Annotated return is fully declared by the signature and needs no inference metadata"
     );
 
     // Formatting inside a return expression does not change the fingerprint.
-    let reformatted = TsAstSlicer::extract_exported_contracts(
-        path,
-        "export function f() { return {vat:1}; }",
-    )
-    .unwrap();
-    let original = TsAstSlicer::extract_exported_contracts(
-        path,
-        "export function f() { return { vat: 1 }; }",
-    )
-    .unwrap();
+    let reformatted =
+        TsAstSlicer::extract_exported_contracts(path, "export function f() { return {vat:1}; }")
+            .unwrap();
+    let original =
+        TsAstSlicer::extract_exported_contracts(path, "export function f() { return { vat: 1 }; }")
+            .unwrap();
     assert_eq!(
         original[0].inferred_return_evidence, reformatted[0].inferred_return_evidence,
         "Return-evidence fingerprint must be formatting-invariant"
