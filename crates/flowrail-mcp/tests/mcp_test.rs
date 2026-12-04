@@ -322,7 +322,11 @@ fn test_rollback_forward_target_rejected_via_mcp() {
 
     let files = ["src/gate0.ts", "src/gate1.ts", "src/gate2.ts"];
     for (i, f) in files.iter().enumerate() {
-        fs::write(temp_dir.join(f), format!("export const g{} = 'original';\n", i)).unwrap();
+        fs::write(
+            temp_dir.join(f),
+            format!("export const g{} = 'original';\n", i),
+        )
+        .unwrap();
     }
 
     let mut graph = CodebaseGraph::new();
@@ -370,10 +374,7 @@ fn test_rollback_forward_target_rejected_via_mcp() {
         .unwrap();
 
     // Forward rollback to gate 2 from gate 0 must be rejected and change nothing.
-    let res = engine.dispatch_tool(
-        "corridor_abort_or_rollback",
-        &json!({ "to_gate_index": 2 }),
-    );
+    let res = engine.dispatch_tool("corridor_abort_or_rollback", &json!({ "to_gate_index": 2 }));
     assert!(res.is_err(), "Forward rollback via MCP must be rejected");
     let err_str = res.err().unwrap().to_string();
     assert!(
@@ -383,10 +384,7 @@ fn test_rollback_forward_target_rejected_via_mcp() {
     );
 
     // One step forward is still forward.
-    let res = engine.dispatch_tool(
-        "corridor_abort_or_rollback",
-        &json!({ "to_gate_index": 1 }),
-    );
+    let res = engine.dispatch_tool("corridor_abort_or_rollback", &json!({ "to_gate_index": 1 }));
     assert!(res.is_err(), "Rollback one gate forward must be rejected");
 
     // Session is intact: gate 0 is still active and a current-target rollback works.

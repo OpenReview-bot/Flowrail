@@ -261,7 +261,9 @@ fn test_rollback_current_and_backward_targets_restore_checkpoints() {
     session
         .propose_gate_edit(0, "src/a.ts", "export const a = 'edited';\n", "h0", false)
         .expect("Propose edit at gate 0 should succeed");
-    session.advance_gate().expect("Advance gate 0 should succeed");
+    session
+        .advance_gate()
+        .expect("Advance gate 0 should succeed");
     assert_eq!(session.phase, SessionPhase::ActiveGate(1));
     assert_eq!(session.plan.gates[0].status, GateStatus::Verified);
 
