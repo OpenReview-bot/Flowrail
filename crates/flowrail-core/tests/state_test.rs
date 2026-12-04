@@ -203,7 +203,11 @@ fn test_propose_gate_edit_out_of_order_rejected_before_any_write() {
     fs::create_dir_all(temp_dir.join("src")).unwrap();
     let gate1_path = temp_dir.join("src/gate1.ts");
     let original_gate1 = "export const gate1 = 'original';\n";
-    fs::write(temp_dir.join("src/gate0.ts"), "export const gate0 = 'g0';\n").unwrap();
+    fs::write(
+        temp_dir.join("src/gate0.ts"),
+        "export const gate0 = 'g0';\n",
+    )
+    .unwrap();
     fs::write(&gate1_path, original_gate1).unwrap();
 
     let mut session = two_gate_session(&temp_dir);
@@ -245,7 +249,11 @@ fn test_propose_gate_edit_invalid_index_rejected_without_side_effects() {
     let guard = TempDirGuard::new("flowrail_state_invalid_index");
     let temp_dir = guard.path().to_path_buf();
     fs::create_dir_all(temp_dir.join("src")).unwrap();
-    fs::write(temp_dir.join("src/gate0.ts"), "export const gate0 = 'g0';\n").unwrap();
+    fs::write(
+        temp_dir.join("src/gate0.ts"),
+        "export const gate0 = 'g0';\n",
+    )
+    .unwrap();
 
     let mut session = two_gate_session(&temp_dir);
 
