@@ -104,8 +104,7 @@ fn test_grep_regex_alternation_finds_both_lines() {
 
 #[test]
 fn test_grep_literal_mode_matches_exact_pipe_text() {
-    let (temp_dir, sample_file) =
-        write_sample("flowrail_grep_literal_pipe", "foo\nbar\nfoo|bar\n");
+    let (temp_dir, sample_file) = write_sample("flowrail_grep_literal_pipe", "foo\nbar\nfoo|bar\n");
 
     let report = CorridorGrep::search(
         &temp_dir,
