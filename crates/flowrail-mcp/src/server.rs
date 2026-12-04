@@ -28,7 +28,10 @@ fn validate_envelope(req: &Value) -> Result<RequestEnvelope, Value> {
     let invalid = |id: Value, message: &str| Err(error_response(id, -32600, message.to_string()));
 
     let Some(obj) = req.as_object() else {
-        return invalid(Value::Null, "Invalid Request: request must be a JSON object");
+        return invalid(
+            Value::Null,
+            "Invalid Request: request must be a JSON object",
+        );
     };
 
     // An id of any other type cannot be echoed back, so the error id stays null.
@@ -39,7 +42,7 @@ fn validate_envelope(req: &Value) -> Result<RequestEnvelope, Value> {
             return invalid(
                 Value::Null,
                 "Invalid Request: id must be a string, number or null",
-            )
+            );
         }
     };
 
@@ -80,11 +83,8 @@ impl McpStdioServer {
             let req: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
-                    let err_resp = error_response(
-                        Value::Null,
-                        -32700,
-                        format!("Parse error: {}", e),
-                    );
+                    let err_resp =
+                        error_response(Value::Null, -32700, format!("Parse error: {}", e));
                     writeln!(writer, "{}", err_resp)?;
                     writer.flush()?;
                     continue;
@@ -151,11 +151,7 @@ impl McpStdioServer {
                         }),
                     }
                 }
-                _ => error_response(
-                    id,
-                    -32601,
-                    format!("Method not found: {}", envelope.method),
-                ),
+                _ => error_response(id, -32601, format!("Method not found: {}", envelope.method)),
             };
 
             writeln!(writer, "{}", serde_json::to_string(&response)?)?;

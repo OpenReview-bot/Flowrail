@@ -22,7 +22,11 @@ fn temp_dir(prefix: &str) -> PathBuf {
 }
 
 fn run_session(input: &str) -> Vec<Value> {
-    run_session_with_engine(CodebaseGraph::new(), &temp_dir("flowrail_stdio_envelope"), input)
+    run_session_with_engine(
+        CodebaseGraph::new(),
+        &temp_dir("flowrail_stdio_envelope"),
+        input,
+    )
 }
 
 fn run_session_with_engine(graph: CodebaseGraph, dir: &PathBuf, input: &str) -> Vec<Value> {
@@ -157,9 +161,11 @@ fn test_stdio_envelope_validation_table() {
             match expected_code {
                 Some(code) => {
                     assert_eq!(
-                        resp["error"]["code"], json!(code),
+                        resp["error"]["code"],
+                        json!(code),
                         "case '{}': wrong error code in {:?}",
-                        case.name, resp
+                        case.name,
+                        resp
                     );
                     assert!(
                         resp.get("result").is_none(),
