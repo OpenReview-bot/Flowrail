@@ -144,8 +144,7 @@ impl ContractHasher {
                 continue;
             }
             modified.push((*name).clone());
-            if let ([(sig_b, kind_b)], [(sig_a, kind_a)]) =
-                (group_b.as_slice(), group_a.as_slice())
+            if let ([(sig_b, kind_b)], [(sig_a, kind_a)]) = (group_b.as_slice(), group_a.as_slice())
             {
                 if let Some(reason) =
                     Self::classify_symbol_change(name, *kind_b, sig_b, *kind_a, sig_a)

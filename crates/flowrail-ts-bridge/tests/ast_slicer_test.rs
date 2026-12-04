@@ -158,10 +158,7 @@ export function load(value: unknown): string {
 
     let contracts_after =
         TsAstSlicer::extract_exported_contracts(path, ts_after_removed).expect("Should extract");
-    let diff = flowrail_core::contract::ContractHasher::diff_surfaces(
-        &contracts,
-        &contracts_after,
-    );
+    let diff = flowrail_core::contract::ContractHasher::diff_surfaces(&contracts, &contracts_after);
     assert!(
         diff.is_breaking,
         "Removing the string overload must be classified breaking, got: {:?}",
