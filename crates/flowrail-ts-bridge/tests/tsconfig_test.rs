@@ -148,8 +148,7 @@ fn test_strip_trailing_commas_preserves_string_contents() {
 
 #[test]
 fn test_tsconfig_trailing_commas_match_strict_equivalent() {
-    let base =
-        std::env::temp_dir().join(format!("flowrail_test_trailing_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("flowrail_test_trailing_{}", std::process::id()));
     let strict_dir = base.join("strict");
     let jsonc_dir = base.join("jsonc");
     let _ = fs::remove_dir_all(&base);
