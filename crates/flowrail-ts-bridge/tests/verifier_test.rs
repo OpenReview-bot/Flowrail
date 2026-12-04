@@ -29,11 +29,8 @@ fn test_verifier_syntax_validation() {
 }
 
 fn fake_compiler_workspace(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "flowrail_verifier_{}_{}",
-        name,
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("flowrail_verifier_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -54,14 +51,9 @@ fn write_fake_compiler(dir: &Path, body: &str) -> PathBuf {
 fn test_verifier_missing_compiler_fails_closed() {
     let dir = fake_compiler_workspace("missing");
     let missing = dir.join("no-such-npx");
-    let result = TsGateVerifier::verify_gate_edit_with_compiler(
-        &dir,
-        "valid.ts",
-        VALID_TS,
-        true,
-        &missing,
-    )
-    .unwrap();
+    let result =
+        TsGateVerifier::verify_gate_edit_with_compiler(&dir, "valid.ts", VALID_TS, true, &missing)
+            .unwrap();
     assert!(result.syntax_clean);
     assert!(!result.typecheck_ran, "compiler never ran");
     assert!(
@@ -85,7 +77,11 @@ fn test_verifier_global_compiler_error_fails_closed() {
     let result =
         TsGateVerifier::verify_gate_edit_with_compiler(&dir, "valid.ts", VALID_TS, true, &compiler)
             .unwrap();
-    assert!(result.typecheck_ran, "compiler executed and completed, diagnostics: {:?}", result.diagnostics);
+    assert!(
+        result.typecheck_ran,
+        "compiler executed and completed, diagnostics: {:?}",
+        result.diagnostics
+    );
     assert!(
         result.diagnostics.iter().any(|d| d.contains("TS5058")),
         "global error naming no target file must be preserved, got: {:?}",
@@ -109,7 +105,11 @@ fn test_verifier_target_file_error_reported() {
         &compiler,
     )
     .unwrap();
-    assert!(result.typecheck_ran, "diagnostics: {:?}", result.diagnostics);
+    assert!(
+        result.typecheck_ran,
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
     assert!(
         result
             .diagnostics
@@ -124,11 +124,16 @@ fn test_verifier_target_file_error_reported() {
 #[test]
 fn test_verifier_unclassified_nonzero_exit_fails_closed() {
     let dir = fake_compiler_workspace("unclassified");
-    let compiler = write_fake_compiler(&dir, "echo \"totally unstructured failure output\"\nexit 1");
+    let compiler =
+        write_fake_compiler(&dir, "echo \"totally unstructured failure output\"\nexit 1");
     let result =
         TsGateVerifier::verify_gate_edit_with_compiler(&dir, "valid.ts", VALID_TS, true, &compiler)
             .unwrap();
-    assert!(result.typecheck_ran, "diagnostics: {:?}", result.diagnostics);
+    assert!(
+        result.typecheck_ran,
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
     assert!(
         result
             .diagnostics
@@ -148,7 +153,11 @@ fn test_verifier_compiler_success_reports_ran() {
         TsGateVerifier::verify_gate_edit_with_compiler(&dir, "valid.ts", VALID_TS, true, &compiler)
             .unwrap();
     assert!(result.syntax_clean);
-    assert!(result.typecheck_ran, "diagnostics: {:?}", result.diagnostics);
+    assert!(
+        result.typecheck_ran,
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
     assert!(
         result.diagnostics.is_empty(),
         "clean compiler run must stay clean, got: {:?}",
