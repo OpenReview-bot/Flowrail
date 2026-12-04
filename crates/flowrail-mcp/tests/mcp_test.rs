@@ -642,7 +642,6 @@ fn test_propose_edit_dry_run_targeted_edits_diff_and_diagnostics_scope() {
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
-
 fn two_gate_graph() -> CodebaseGraph {
     // Mirrors a SCIP-loaded graph: alpha calls beta within the same file.
     let mut graph = CodebaseGraph::new();
@@ -700,10 +699,7 @@ fn find_symbol_line_start(engine: &mut CorridorMcpEngine, query: &str) -> Option
     let parsed: Value = serde_json::from_str(&res).unwrap();
     parsed["symbols"]
         .as_array()
-        .and_then(|syms| {
-            syms.iter()
-                .find(|s| s["display_name"] == query)
-        })
+        .and_then(|syms| syms.iter().find(|s| s["display_name"] == query))
         .and_then(|s| s["line_range"][0].as_u64())
 }
 
@@ -859,10 +855,8 @@ fn test_removed_gate_symbol_reports_stale_plan() {
     );
 
     // Rollback is the recovery path and must stay available on a stale plan.
-    let rollback = engine.dispatch_tool(
-        "corridor_abort_or_rollback",
-        &json!({ "to_gate_index": 0 }),
-    );
+    let rollback =
+        engine.dispatch_tool("corridor_abort_or_rollback", &json!({ "to_gate_index": 0 }));
     assert!(
         rollback.is_ok(),
         "rollback must remain available on a stale plan: {:?}",

@@ -115,7 +115,8 @@ impl CorridorMcpEngine {
             self.session_stale = false;
             return;
         };
-        let mut fresh_nodes: Vec<Option<SemanticNode>> = Vec::with_capacity(session.plan.gates.len());
+        let mut fresh_nodes: Vec<Option<SemanticNode>> =
+            Vec::with_capacity(session.plan.gates.len());
         let mut stale = false;
         for gate in &session.plan.gates {
             match self.graph.get_node_by_symbol(&gate.node.symbol_id) {
