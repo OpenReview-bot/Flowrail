@@ -24,11 +24,8 @@ fn edges_between(
 }
 
 fn write_fixture(tag: &str, files: &[(&str, &str)]) -> PathBuf {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "flowrail_ref_test_{}_{}",
-        std::process::id(),
-        tag
-    ));
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_ref_test_{}_{}", std::process::id(), tag));
     let _ = fs::remove_dir_all(&temp_dir);
     for (rel, code) in files {
         let path = temp_dir.join(rel);
@@ -226,10 +223,17 @@ fn test_ast_fallback_genuine_call_edge_uses_call_site() {
 
     let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
     let edges = edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo");
-    assert_eq!(edges.len(), 1, "a genuine call must create exactly one edge");
+    assert_eq!(
+        edges.len(),
+        1,
+        "a genuine call must create exactly one edge"
+    );
     assert_eq!(edges[0].0, EdgeKind::Calls);
     assert_eq!(edges[0].1, EdgeConfidence::Extracted);
-    assert_eq!(edges[0].2, 5, "call site must be the line of the actual call");
+    assert_eq!(
+        edges[0].2, 5,
+        "call site must be the line of the actual call"
+    );
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
