@@ -1214,7 +1214,8 @@ mod tests {
         }
         if old_count > 0 && start_idx + old_count == before_lines.len() {
             assert_eq!(
-                removed_no_newline, !before_lines.last().unwrap().1,
+                removed_no_newline,
+                !before_lines.last().unwrap().1,
                 "newline marker must reflect the original's final line"
             );
         }
