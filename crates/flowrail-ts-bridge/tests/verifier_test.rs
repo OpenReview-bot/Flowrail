@@ -12,9 +12,8 @@ fn locate_typescript() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
-        "../../docs/Flowrail-Full-Specs/fixtures/ecommerce-trap/node_modules/typescript",
-    );
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/Flowrail-Full-Specs/fixtures/ecommerce-trap/node_modules/typescript");
     if fixture.join("bin/tsc").exists() {
         return Some(fixture);
     }
