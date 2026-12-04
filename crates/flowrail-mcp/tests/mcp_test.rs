@@ -684,7 +684,9 @@ fn test_open_via_display_name_alias_records_canonical_frecency() {
         "alias open must increment the canonical symbol's frecency score"
     );
     assert_eq!(
-        engine.frecency.get_score("CheckoutController.processCheckout"),
+        engine
+            .frecency
+            .get_score("CheckoutController.processCheckout"),
         0.0,
         "frecency must not be recorded under the raw alias string"
     );
@@ -699,10 +701,7 @@ fn test_open_via_display_name_alias_records_canonical_frecency() {
     let find_json: Value = serde_json::from_str(&find_res).unwrap();
     assert_eq!(find_json["symbols"][0]["symbol_id"], symbol_id);
     assert!(
-        find_json["symbols"][0]["frecency_score"]
-            .as_f64()
-            .unwrap()
-            > 0.0,
+        find_json["symbols"][0]["frecency_score"].as_f64().unwrap() > 0.0,
         "search hit for the canonical symbol must carry the frecency boost"
     );
 }
