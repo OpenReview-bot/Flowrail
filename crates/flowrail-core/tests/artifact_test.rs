@@ -404,9 +404,10 @@ fn test_distinct_plans_persist_separately() {
     assert_eq!(parsed_deep["deterministic"]["total_gates"], 3);
 
     // latest.json remains a stable pointer to the most recent save.
-    let parsed_latest: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(temp_dir.join("latest.json")).expect("Read latest"))
-            .expect("Parse latest");
+    let parsed_latest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(temp_dir.join("latest.json")).expect("Read latest"),
+    )
+    .expect("Parse latest");
     assert_eq!(parsed_latest["artifact_id"], art_deep.artifact_id);
 
     let _ = fs::remove_dir_all(&temp_dir);
