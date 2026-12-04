@@ -189,8 +189,7 @@ impl ScipGraphBuilder {
                 Some(list) => list,
                 None => continue,
             };
-            let source_text =
-                fs::read_to_string(workspace_root.join(rel_path)).unwrap_or_default();
+            let source_text = fs::read_to_string(workspace_root.join(rel_path)).unwrap_or_default();
 
             for occ in &doc.occurrences {
                 let is_definition = (occ.symbol_roles & (SymbolRole::Definition as i32)) != 0;
@@ -211,9 +210,7 @@ impl ScipGraphBuilder {
                         owners
                             .iter()
                             .filter(|(b_start, b_end, _, _, _)| byte >= *b_start && byte < *b_end)
-                            .min_by_key(|(b_start, b_end, _, _, _)| {
-                                b_end.saturating_sub(*b_start)
-                            })
+                            .min_by_key(|(b_start, b_end, _, _, _)| b_end.saturating_sub(*b_start))
                     })
                     .or_else(|| {
                         owners
@@ -221,9 +218,7 @@ impl ScipGraphBuilder {
                             .filter(|(_, _, s_line, e_line, _)| {
                                 ref_line >= *s_line && ref_line <= *e_line
                             })
-                            .min_by_key(|(_, _, s_line, e_line, _)| {
-                                e_line.saturating_sub(*s_line)
-                            })
+                            .min_by_key(|(_, _, s_line, e_line, _)| e_line.saturating_sub(*s_line))
                     });
                 if let Some((_, _, _, _, caller_symbol)) = owner
                     && caller_symbol != &occ.symbol

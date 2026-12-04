@@ -234,7 +234,10 @@ fn test_scip_same_line_definitions_keep_distinct_spans_and_edges() {
     let helper = graph.get_node_by_symbol(sym_helper).expect("helper node");
 
     // Each declaration on the shared line keeps its own span.
-    assert_eq!(first.byte_range.0, source.find("export function first").unwrap());
+    assert_eq!(
+        first.byte_range.0,
+        source.find("export function first").unwrap()
+    );
     assert_eq!(
         second.byte_range.0,
         source.find("export function second").unwrap()
@@ -275,7 +278,13 @@ fn test_scip_same_line_definitions_utf16_columns() {
         scip_occurrence(source, helper_pos, 6, sym_helper, def, true),
         scip_occurrence(source, call_pos, 6, sym_helper, 0, true),
     ];
-    let graph = build_scip_graph("flowrail_scip_utf16", "src/utf16.ts", source, occurrences, true);
+    let graph = build_scip_graph(
+        "flowrail_scip_utf16",
+        "src/utf16.ts",
+        source,
+        occurrences,
+        true,
+    );
 
     let first = graph.get_node_by_symbol(sym_first).expect("first node");
     let second = graph.get_node_by_symbol(sym_second).expect("second node");
