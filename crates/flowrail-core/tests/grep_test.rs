@@ -91,8 +91,8 @@ fn test_grep_limited_results_stable_across_input_orders() {
 
     let mut formatted_reports = Vec::new();
     for order in &orders {
-        let report = CorridorGrep::search(&temp_dir, order, "needle", false, None, 0, 4, None)
-            .unwrap();
+        let report =
+            CorridorGrep::search(&temp_dir, order, "needle", false, None, 0, 4, None).unwrap();
         formatted_reports.push(CorridorGrep::format_report_compact(&report));
     }
 
@@ -100,7 +100,8 @@ fn test_grep_limited_results_stable_across_input_orders() {
     assert_eq!(formatted_reports[0], formatted_reports[2]);
 
     // Canonical subset: sorted path order fills the limit from a_first.ts on.
-    let report = CorridorGrep::search(&temp_dir, &files, "needle", false, None, 0, 4, None).unwrap();
+    let report =
+        CorridorGrep::search(&temp_dir, &files, "needle", false, None, 0, 4, None).unwrap();
     let names: Vec<&str> = report.files.iter().map(|f| f.file_path.as_str()).collect();
     assert_eq!(names, ["a_first.ts", "b_second.ts"]);
     assert_eq!(report.total_matches, 6);
@@ -115,11 +116,7 @@ fn test_grep_duplicate_input_paths_scanned_once() {
     fs::create_dir_all(&temp_dir).unwrap();
     let files = write_dense_hit_files(&temp_dir);
 
-    let with_dup = vec![
-        files[0].clone(),
-        files[0].clone(),
-        files[1].clone(),
-    ];
+    let with_dup = vec![files[0].clone(), files[0].clone(), files[1].clone()];
     let report =
         CorridorGrep::search(&temp_dir, &with_dup, "needle", false, None, 0, 30, None).unwrap();
 
