@@ -872,8 +872,10 @@ impl FlowrailArtifact {
 
         // 2. Anti-Hallucination Gate: grounded files must resolve to a canonical
         // workspace-relative path; suffix matches in either direction are not identity.
-        let valid_files: HashSet<String> =
-            valid_files.iter().map(|f| canonical_grounded_path(f)).collect();
+        let valid_files: HashSet<String> = valid_files
+            .iter()
+            .map(|f| canonical_grounded_path(f))
+            .collect();
         for f in &enrichment.anti_slop_contract.grounded_files {
             let canonical = canonical_grounded_path(f);
             if canonical.is_empty() || !valid_files.contains(&canonical) {

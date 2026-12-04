@@ -333,7 +333,10 @@ fn test_artifact_rejects_excessive_bounded_steps_adhd_rule_9() {
     );
 }
 
-fn enrichment_with_grounding(grounded_symbols: Vec<String>, grounded_files: Vec<String>) -> AiEnrichment {
+fn enrichment_with_grounding(
+    grounded_symbols: Vec<String>,
+    grounded_files: Vec<String>,
+) -> AiEnrichment {
     AiEnrichment {
         status: EnrichmentStatus::Enriched,
         human_readable_summary: "Some summary".to_string(),
@@ -364,10 +367,7 @@ fn test_artifact_rejects_empty_grounded_symbol() {
     let workspace = PathBuf::from("/fake/workspace");
     let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
 
-    let enrichment = enrichment_with_grounding(
-        vec![String::new()],
-        vec!["src/tax.ts".to_string()],
-    );
+    let enrichment = enrichment_with_grounding(vec![String::new()], vec!["src/tax.ts".to_string()]);
     let err = artifact
         .apply_and_validate_enrichment(enrichment)
         .unwrap_err();
