@@ -809,7 +809,7 @@ impl CorridorMcpEngine {
                     "SNAPSHOT_READ_FAILED: Cannot read {}: {}",
                     rel_path,
                     e
-                ))
+                ));
             }
         };
 

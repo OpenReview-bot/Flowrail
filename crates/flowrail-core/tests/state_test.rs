@@ -138,9 +138,17 @@ fn test_snapshot_distinguishes_empty_file_from_missing_file() {
 
     // Editing the empty file works, and rollback restores an existing empty file (not a deletion).
     session
-        .propose_gate_edit(0, "src/empty.ts", "export const a = 1;\n", "hash_new", false)
+        .propose_gate_edit(
+            0,
+            "src/empty.ts",
+            "export const a = 1;\n",
+            "hash_new",
+            false,
+        )
         .expect("edit of an empty file should succeed");
-    session.rollback_to_gate(0).expect("rollback should succeed");
+    session
+        .rollback_to_gate(0)
+        .expect("rollback should succeed");
     assert!(
         empty_file.exists(),
         "rollback must restore the empty file, not delete it"

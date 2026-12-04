@@ -159,7 +159,11 @@ impl CorridorSession {
         Ok(())
     }
 
-    pub fn get_or_snapshot_file(&self, gate_index: usize, file_path: &str) -> Result<(String, bool)> {
+    pub fn get_or_snapshot_file(
+        &self,
+        gate_index: usize,
+        file_path: &str,
+    ) -> Result<(String, bool)> {
         let abs_path = self.workspace_root.join(file_path);
         let file_existed = abs_path.exists();
         let original_content = if let Some(existing) = self.checkpoints.get(&gate_index) {
