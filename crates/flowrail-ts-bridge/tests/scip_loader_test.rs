@@ -53,8 +53,7 @@ export class CheckoutController {
 
 #[test]
 fn test_build_from_directory_indexes_exported_arrow_functions() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("flowrail_arrow_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("flowrail_arrow_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(temp_dir.join("src/checkout")).unwrap();
 
@@ -63,7 +62,11 @@ export const checkout = () => {
     return 1;
 };
 "#;
-    fs::write(temp_dir.join("src/checkout/checkout.service.ts"), service_code).unwrap();
+    fs::write(
+        temp_dir.join("src/checkout/checkout.service.ts"),
+        service_code,
+    )
+    .unwrap();
 
     let controller_code = r#"
 import { checkout } from "./checkout.service";
