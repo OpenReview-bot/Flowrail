@@ -608,7 +608,10 @@ fn test_second_open_rejected_while_checkpoints_outstanding() {
         "Opening a new corridor must not silently discard an active edit session"
     );
     assert!(
-        res.err().unwrap().to_string().contains("ACTIVE_SESSION_CONFLICT"),
+        res.err()
+            .unwrap()
+            .to_string()
+            .contains("ACTIVE_SESSION_CONFLICT"),
         "Rejection must name the active-session conflict"
     );
 
