@@ -183,7 +183,9 @@ mod tests {
     fn test_run_command_drains_large_output_on_both_streams() {
         let child = spawn_helper("verbose");
         let out = run_command_with_timeout(child, std::time::Duration::from_secs(30))
-            .unwrap_or_else(|timed_out| panic!("verbose child must finish (timed_out={timed_out})"));
+            .unwrap_or_else(|timed_out| {
+                panic!("verbose child must finish (timed_out={timed_out})")
+            });
         assert!(out.status.success());
         // The helper is the test binary itself, so harness chatter shares the pipes; count payload bytes instead.
         let payload_in = |bytes: &[u8]| bytes.iter().filter(|&&b| b == b'x').count();
