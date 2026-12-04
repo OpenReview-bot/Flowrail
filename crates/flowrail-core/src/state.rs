@@ -237,8 +237,8 @@ impl CorridorSession {
                     idx
                 )
             })?;
-            let current =
-                std::fs::read_to_string(self.workspace_root.join(&chk.file_path)).map_err(|e| {
+            let current = std::fs::read_to_string(self.workspace_root.join(&chk.file_path))
+                .map_err(|e| {
                     anyhow!(
                         "STALE_VERIFICATION_EVIDENCE: Gate {} file {} cannot be read ({}); \
                         re-propose its current content before advancing.",
