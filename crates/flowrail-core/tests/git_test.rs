@@ -237,12 +237,8 @@ fn test_git_co_change_coupling_nested_workspace() {
 
     // Nested workspace query: targets and results are workspace-relative
     let workspace = root.join("packages/app");
-    let coupled = GitStatusResolver::find_co_changed_files(
-        &workspace,
-        &["src/a.ts".to_string()],
-        50,
-        2,
-    );
+    let coupled =
+        GitStatusResolver::find_co_changed_files(&workspace, &["src/a.ts".to_string()], 50, 2);
 
     assert_eq!(coupled.len(), 1);
     assert_eq!(coupled[0].file_path, "src/b.ts");
