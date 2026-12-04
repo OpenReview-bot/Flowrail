@@ -69,7 +69,9 @@ fn test_directory_index_reports_malformed_and_unreadable_files() {
         "malformed file must be reported with its identity, got: {diagnostics:?}"
     );
     assert!(
-        diagnostics.iter().any(|d| d.file_path == "src/unreadable.ts"),
+        diagnostics
+            .iter()
+            .any(|d| d.file_path == "src/unreadable.ts"),
         "unreadable file must be reported with its identity, got: {diagnostics:?}"
     );
     assert!(
