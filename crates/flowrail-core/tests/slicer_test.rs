@@ -325,7 +325,11 @@ fn build_cyclic_mutation_graph() -> (CodebaseGraph, String, String) {
     // cycles (F->T, F->D) yet sits at distance 1 from T; entry E calls F.
     let mut graph = CodebaseGraph::new();
 
-    let entry = cyclic_fixture_node("src/cyc/entry.ts#Entry.run", "Entry.run", NodeRole::EntryGate);
+    let entry = cyclic_fixture_node(
+        "src/cyc/entry.ts#Entry.run",
+        "Entry.run",
+        NodeRole::EntryGate,
+    );
     let facade = cyclic_fixture_node(
         "src/cyc/facade.ts#Facade.run",
         "Facade.run",
