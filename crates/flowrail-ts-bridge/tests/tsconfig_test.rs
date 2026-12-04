@@ -288,8 +288,10 @@ fn test_root_relative_specifier_resolution() {
 
 #[test]
 fn test_tsconfig_extends_inherits_base_config_options() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("flowrail_test_extends_inherit_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_inherit_{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
 
@@ -322,8 +324,10 @@ fn test_tsconfig_extends_inherits_base_config_options() {
 
 #[test]
 fn test_tsconfig_extends_origin_is_declaring_config_dir() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("flowrail_test_extends_origin_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_origin_{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(tmp_dir.join("configs/lib")).unwrap();
     fs::create_dir_all(tmp_dir.join("src")).unwrap();
@@ -361,8 +365,10 @@ fn test_tsconfig_extends_origin_is_declaring_config_dir() {
 
 #[test]
 fn test_tsconfig_extends_child_paths_override_base() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("flowrail_test_extends_override_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_override_{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(tmp_dir.join("configs/shared")).unwrap();
     fs::create_dir_all(tmp_dir.join("configs/lib")).unwrap();
@@ -378,9 +384,17 @@ fn test_tsconfig_extends_child_paths_override_base() {
         }
     }"#;
     fs::write(tmp_dir.join("configs/tsconfig.base.json"), base_content).unwrap();
-    fs::write(tmp_dir.join("configs/shared/from-base.ts"), "export const b = 1;").unwrap();
+    fs::write(
+        tmp_dir.join("configs/shared/from-base.ts"),
+        "export const b = 1;",
+    )
+    .unwrap();
     fs::write(tmp_dir.join("configs/lib/thing.ts"), "export const t = 1;").unwrap();
-    fs::write(tmp_dir.join("src/shared/from-child.ts"), "export const c = 1;").unwrap();
+    fs::write(
+        tmp_dir.join("src/shared/from-child.ts"),
+        "export const c = 1;",
+    )
+    .unwrap();
 
     // Child overrides baseUrl and replaces paths wholesale (tsc semantics:
     // a child "paths" option supersedes the base's entire paths map).
@@ -414,8 +428,10 @@ fn test_tsconfig_extends_child_paths_override_base() {
 
 #[test]
 fn test_tsconfig_extends_chain_inherits_base_url() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("flowrail_test_extends_chain_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_chain_{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
 
@@ -449,8 +465,10 @@ fn test_tsconfig_extends_chain_inherits_base_url() {
 
 #[test]
 fn test_tsconfig_extends_array_later_entry_overrides_earlier() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("flowrail_test_extends_array_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_array_{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(tmp_dir.join("src/a")).unwrap();
     fs::create_dir_all(tmp_dir.join("src/b")).unwrap();
@@ -484,8 +502,10 @@ fn test_tsconfig_extends_array_later_entry_overrides_earlier() {
 
 #[test]
 fn test_tsconfig_extends_cycle_keeps_own_options() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("flowrail_test_extends_cycle_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_cycle_{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
 

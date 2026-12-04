@@ -108,15 +108,15 @@ impl TsConfigResolver {
         let parsed: Value = match serde_json::from_str(&Self::strip_jsonc_comments(&content)) {
             Ok(parsed) => parsed,
             Err(err) => {
-                tracing::warn!(
-                    "failed to parse tsconfig {}: {err}",
-                    config_path.display()
-                );
+                tracing::warn!("failed to parse tsconfig {}: {err}", config_path.display());
                 return None;
             }
         };
 
-        let config_dir = config_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let config_dir = config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         chain.push(identity);
         let mut effective = EffectiveOptions::default();
         for spec in Self::extends_specs(&parsed) {
@@ -195,8 +195,7 @@ impl TsConfigResolver {
         }
         let mut dir = Some(config_dir);
         while let Some(current) = dir {
-            if let Some(found) = Self::probe_config_file(&current.join("node_modules").join(spec))
-            {
+            if let Some(found) = Self::probe_config_file(&current.join("node_modules").join(spec)) {
                 return Some(found);
             }
             dir = current.parent();
