@@ -111,8 +111,10 @@ export function calculateC(): number { return 30; }
 
 #[test]
 fn test_build_from_directory_distinguishes_static_and_instance_methods() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("flowrail_static_method_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!(
+        "flowrail_static_method_test_{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(temp_dir.join("src")).unwrap();
 
