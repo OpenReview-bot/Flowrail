@@ -321,7 +321,10 @@ fn test_advance_gate_transitive_expansion_propagates_dependents() {
     assert_eq!(gate_b.blast_radius.contagion_index, 1);
     assert_eq!(gate_b.blast_radius.risk_level, BlastRiskLevel::Moderate);
     assert_eq!(gate_b.blast_radius.external_dependents.len(), 1);
-    assert_eq!(gate_b.blast_radius.external_dependents[0].symbol_id, A_SYMBOL);
+    assert_eq!(
+        gate_b.blast_radius.external_dependents[0].symbol_id,
+        A_SYMBOL
+    );
     assert_eq!(gate_b.blast_radius.external_dependents[0].call_site_line, 7);
 
     // Mutate B without acknowledging A: the contagion barrier must fire for A.
@@ -372,7 +375,11 @@ fn test_advance_gate_transitive_expansion_propagates_dependents() {
         .collect();
     symbols.sort_unstable();
     symbols.dedup();
-    assert_eq!(symbols.len(), 3, "expansion must not introduce duplicate gates");
+    assert_eq!(
+        symbols.len(),
+        3,
+        "expansion must not introduce duplicate gates"
+    );
 }
 
 #[test]
@@ -393,8 +400,7 @@ fn test_advance_gate_unresolvable_dependent_stops_advancement() {
     });
 
     let mut plan = plan_with_only_c();
-    plan.gates[0].blast_radius.external_dependents[0].symbol_id =
-        "src/ghost.ts#ghost".to_string();
+    plan.gates[0].blast_radius.external_dependents[0].symbol_id = "src/ghost.ts#ghost".to_string();
     plan.gates[0].blast_radius.external_dependents[0].file_path = "src/ghost.ts".to_string();
 
     let mut session = CorridorSession::new(plan, guard.path().to_path_buf());
