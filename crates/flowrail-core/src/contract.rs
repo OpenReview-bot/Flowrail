@@ -224,11 +224,7 @@ impl ContractHasher {
         }
     }
 
-    fn classify_object_change(
-        name: &str,
-        sig_before: &str,
-        sig_after: &str,
-    ) -> Option<String> {
+    fn classify_object_change(name: &str, sig_before: &str, sig_after: &str) -> Option<String> {
         let props_before = Self::parse_interface_properties(sig_before);
         let props_after = Self::parse_interface_properties(sig_after);
 
@@ -268,11 +264,7 @@ impl ContractHasher {
         None
     }
 
-    fn classify_type_alias_change(
-        name: &str,
-        sig_before: &str,
-        sig_after: &str,
-    ) -> Option<String> {
+    fn classify_type_alias_change(name: &str, sig_before: &str, sig_after: &str) -> Option<String> {
         let expr_before = Self::alias_type_expr(sig_before);
         let expr_after = Self::alias_type_expr(sig_after);
         let object_before = expr_before.starts_with('{');
