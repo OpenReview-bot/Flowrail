@@ -73,6 +73,8 @@ fn fake_compiler_workspace(name: &str) -> PathBuf {
     dir
 }
 
+static FAKE_EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn write_fake_compiler(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("fake-npx");
     fs::write(&path, format!("#!/bin/sh\n{}\n", body)).unwrap();
@@ -86,6 +88,7 @@ fn write_fake_compiler(dir: &Path, body: &str) -> PathBuf {
 
 #[test]
 fn test_verifier_missing_compiler_fails_closed() {
+    let _guard = FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = fake_compiler_workspace("missing");
     let missing = dir.join("no-such-npx");
     let result =
@@ -106,6 +109,7 @@ fn test_verifier_missing_compiler_fails_closed() {
 
 #[test]
 fn test_verifier_global_compiler_error_fails_closed() {
+    let _guard = FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = fake_compiler_workspace("global");
     let compiler = write_fake_compiler(
         &dir,
@@ -129,6 +133,7 @@ fn test_verifier_global_compiler_error_fails_closed() {
 
 #[test]
 fn test_verifier_target_file_error_reported() {
+    let _guard = FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = fake_compiler_workspace("target");
     let compiler = write_fake_compiler(
         &dir,
@@ -160,6 +165,7 @@ fn test_verifier_target_file_error_reported() {
 
 #[test]
 fn test_verifier_unclassified_nonzero_exit_fails_closed() {
+    let _guard = FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = fake_compiler_workspace("unclassified");
     let compiler =
         write_fake_compiler(&dir, "echo \"totally unstructured failure output\"\nexit 1");
@@ -184,6 +190,7 @@ fn test_verifier_unclassified_nonzero_exit_fails_closed() {
 
 #[test]
 fn test_verifier_compiler_success_reports_ran() {
+    let _guard = FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = fake_compiler_workspace("success");
     let compiler = write_fake_compiler(&dir, "exit 0");
     let result =
