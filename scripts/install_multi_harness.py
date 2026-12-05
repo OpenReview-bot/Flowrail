@@ -121,20 +121,30 @@ def setup_opencode(root_dir: Path, replace: bool = False):
         try:
             with open(opencode_json_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except Exception:
-            data = {}
+            if not isinstance(data, dict):
+                raise ValueError("top-level JSON value is not an object")
+        except Exception as e:
+            # An existing config we cannot parse must never be replaced by a fresh one.
+            print(f"  [ERROR] Existing {opencode_json_path} is unreadable or invalid ({e}); leaving it untouched. Fix or remove the file and re-run.", file=sys.stderr)
+            return
     mcp_servers = data.setdefault("mcpServers", {})
     mcp_servers["flowrail"] = {
         "command": "flowrail",
         "args": ["mcp"],
         "type": "stdio"
     }
+    tmp_path = opencode_json_path.with_name(opencode_json_path.name + ".tmp")
     try:
-        with open(opencode_json_path, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+        os.replace(tmp_path, opencode_json_path)
         print(f"  [OK] Registered flowrail in {opencode_json_path}")
     except Exception as e:
         print(f"  [WARN] Could not update {opencode_json_path}: {e}", file=sys.stderr)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 def setup_antigravity(root_dir: Path, replace: bool = False):
     home = Path.home()

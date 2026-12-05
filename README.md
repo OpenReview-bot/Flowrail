@@ -66,7 +66,7 @@ npm install -g @mamdouh-aboammar/flowrail
 bun add -g @mamdouh-aboammar/flowrail
 ```
 
-Requires Rust/Cargo (1.75+) on `PATH` when no `flowrail` binary is already installed; the `bin/flowrail` launcher falls back to `cargo run` automatically.
+Requires Rust/Cargo (1.89+) on `PATH` when no `flowrail` binary is already installed; the `bin/flowrail` launcher falls back to `cargo run` automatically.
 
 ### Option B — One-line script
 
@@ -74,7 +74,7 @@ Requires Rust/Cargo (1.75+) on `PATH` when no `flowrail` binary is already insta
 ./install.sh
 ```
 
-Builds the release binary and links it to `~/.cargo/bin/flowrail`. Requires Rust 1.75+ (or installs it via `rustup` if missing).
+Builds the release binary and links it to `~/.cargo/bin/flowrail`. Requires Rust 1.89+ (or installs it via `rustup` if missing).
 
 ### Option C — Cargo directly
 
