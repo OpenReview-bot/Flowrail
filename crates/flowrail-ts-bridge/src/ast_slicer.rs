@@ -15,6 +15,8 @@ pub struct ExtractedTsSymbol {
     pub byte_range: (usize, usize),
     pub line_range: (usize, usize),
     pub is_exported: bool,
+    // Static and instance methods can share a name, so identity needs the dispatch kind.
+    pub is_static: bool,
     pub is_contract: bool,
     pub mutates_state: bool,
     pub signature_hash: String,
@@ -361,6 +363,7 @@ impl TsAstSlicer {
                 byte_range: (start, end),
                 line_range,
                 is_exported,
+                is_static: false,
                 is_contract: true,
                 mutates_state: false,
                 signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -370,6 +373,7 @@ impl TsAstSlicer {
                 byte_range: (start, end),
                 line_range,
                 is_exported,
+                is_static: false,
                 is_contract: true,
                 mutates_state: false,
                 signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -383,6 +387,7 @@ impl TsAstSlicer {
                     byte_range: (start, end),
                     line_range,
                     is_exported,
+                    is_static: false,
                     is_contract: false,
                     mutates_state,
                     signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -398,6 +403,7 @@ impl TsAstSlicer {
                     byte_range: (start, end),
                     line_range,
                     is_exported,
+                    is_static: false,
                     is_contract: false,
                     mutates_state,
                     signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -419,6 +425,7 @@ impl TsAstSlicer {
                             byte_range: (m_start, m_end),
                             line_range: m_line_range,
                             is_exported,
+                            is_static: method.r#static,
                             is_contract: false,
                             mutates_state: Self::slice_mutates_state(m_slice),
                             signature_hash: blake3::hash(m_slice.as_bytes()).to_hex().to_string(),
@@ -442,6 +449,7 @@ impl TsAstSlicer {
                     let d_slice = &source_text[d_start..d_end.min(source_text.len())];
                     Some(ExtractedTsSymbol {
                         name: ident.name.to_string(),
+                        is_static: false,
                         byte_range: (d_start, d_end),
                         line_range: (
                             Self::byte_to_line(line_starts, d_start),
