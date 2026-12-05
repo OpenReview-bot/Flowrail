@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use flowrail_core::artifact::FlowrailArtifact;
 use flowrail_core::frecency::FrecencyStore;
 use flowrail_core::git::GitStatusResolver;
@@ -25,6 +25,22 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+// ValueEnum so clap rejects unknown targets before any file is written.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InitTarget {
+    All,
+    Cursor,
+    Claude,
+    Codex,
+    #[value(name = "opencode")]
+    OpenCode,
+    Windsurf,
+    Zed,
+    #[value(name = "vscode")]
+    VsCode,
+    Antigravity,
 }
 
 #[derive(Subcommand)]
@@ -78,8 +94,8 @@ enum Commands {
     Doctor,
     /// Initializes Flowrail configuration and generates MCP server setups for Claude, Codex, OpenCode, Cursor, Windsurf, Zed, and Antigravity
     Init {
-        #[arg(long, default_value = "all")]
-        target: String,
+        #[arg(long, value_enum, default_value = "all")]
+        target: InitTarget,
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -118,6 +134,17 @@ enum ArtifactCommands {
     },
 }
 
+fn validate_workspace(workspace: &std::path::Path) -> Result<()> {
+    // Doctor must not silently turn an invalid workspace into an empty, "healthy" graph.
+    if !workspace.exists() {
+        anyhow::bail!("Workspace does not exist: {}", workspace.display());
+    }
+    if !workspace.is_dir() {
+        anyhow::bail!("Workspace is not a directory: {}", workspace.display());
+    }
+    Ok(())
+}
+
 fn load_graph(workspace: &std::path::Path) -> Result<flowrail_core::graph::CodebaseGraph> {
     if workspace == std::path::Path::new("/") {
         eprintln!("[flowrail] Workspace resolved to root ('/'). Skipping recursive AST scan.");
@@ -137,7 +164,14 @@ fn load_graph(workspace: &std::path::Path) -> Result<flowrail_core::graph::Codeb
     }
 
     // Fast local AST fallback
-    ScipGraphBuilder::build_from_directory(workspace)
+    let (graph, diagnostics) = ScipGraphBuilder::build_from_directory_with_diagnostics(workspace)?;
+    for diag in &diagnostics {
+        eprintln!(
+            "[flowrail] Incomplete index: {}: {}",
+            diag.file_path, diag.message
+        );
+    }
+    Ok(graph)
 }
 
 fn main() -> Result<()> {
@@ -416,6 +450,7 @@ fn main() -> Result<()> {
             server.run_stdio_loop()?;
         }
         Commands::Doctor => {
+            validate_workspace(&workspace)?;
             let graph = load_graph(&workspace)?;
             let git_resolver = GitStatusResolver::new(workspace.clone());
             let statuses = git_resolver.get_all_statuses();
@@ -454,7 +489,13 @@ fn main() -> Result<()> {
             if let Some(p) = saved_path {
                 println!("Audit Artifact Saved: {}", p.display());
             }
-            println!("Health: All systems operational.");
+            if graph.node_count() == 0 {
+                println!(
+                    "Health: Workspace scanned, but no semantic nodes found (empty workspace)."
+                );
+            } else {
+                println!("Health: All systems operational.");
+            }
         }
         Commands::Init { target, force } => {
             let flowrail_dir = workspace.join(".flowrail");
@@ -483,10 +524,10 @@ fn main() -> Result<()> {
                 flowrail_mcp_path.display()
             );
 
-            let is_all = target == "all";
+            let is_all = target == InitTarget::All;
 
             // 1. Cursor
-            if is_all || target == "cursor" {
+            if is_all || target == InitTarget::Cursor {
                 let cursor_dir = workspace.join(".cursor");
                 std::fs::create_dir_all(&cursor_dir)?;
                 let cursor_mcp_path = cursor_dir.join("mcp.json");
@@ -516,7 +557,7 @@ fn main() -> Result<()> {
             }
 
             // 2. Claude Code & Claude Desktop
-            if is_all || target == "claude" {
+            if is_all || target == InitTarget::Claude {
                 let claude_mcp_path = workspace.join(".mcp.json");
                 if force || !claude_mcp_path.exists() {
                     std::fs::write(&claude_mcp_path, &mcp_str)?;
@@ -544,14 +585,14 @@ fn main() -> Result<()> {
             }
 
             // 3. OpenAI Codex
-            if is_all || target == "codex" {
+            if is_all || target == InitTarget::Codex {
                 let codex_dir = workspace.join(".codex");
                 std::fs::create_dir_all(&codex_dir)?;
                 let codex_toml = codex_dir.join("config.toml");
                 if force || !codex_toml.exists() {
                     let toml_content = format!(
-                        "[mcp_servers.flowrail]\ncommand = \"flowrail\"\nargs = [\"--workspace\", \"{}\", \"mcp\"]\nstartup_timeout_sec = 30.0\ntool_timeout_sec = 450.0\n",
-                        workspace_arg
+                        "[mcp_servers.flowrail]\ncommand = \"flowrail\"\nargs = [\"--workspace\", {}, \"mcp\"]\nstartup_timeout_sec = 30.0\ntool_timeout_sec = 450.0\n",
+                        toml_basic_string(&workspace_arg)
                     );
                     std::fs::write(&codex_toml, toml_content)?;
                     println!("  [OK] Created Codex config: {}", codex_toml.display());
@@ -570,7 +611,7 @@ fn main() -> Result<()> {
             }
 
             // 4. OpenCode
-            if is_all || target == "opencode" {
+            if is_all || target == InitTarget::OpenCode {
                 let opencode_dir = workspace.join(".opencode");
                 std::fs::create_dir_all(&opencode_dir)?;
                 let opencode_json = opencode_dir.join("opencode.json");
@@ -604,7 +645,7 @@ fn main() -> Result<()> {
             }
 
             // 5. Windsurf
-            if is_all || target == "windsurf" {
+            if is_all || target == InitTarget::Windsurf {
                 let windsurf_dir = workspace.join(".windsurf");
                 std::fs::create_dir_all(&windsurf_dir)?;
                 let ws_mcp = windsurf_dir.join("mcp_config.json");
@@ -620,7 +661,7 @@ fn main() -> Result<()> {
             }
 
             // 6. Zed
-            if is_all || target == "zed" {
+            if is_all || target == InitTarget::Zed {
                 let zed_dir = workspace.join(".zed");
                 std::fs::create_dir_all(&zed_dir)?;
                 let zed_cfg = zed_dir.join("settings.json");
@@ -643,7 +684,7 @@ fn main() -> Result<()> {
             }
 
             // 7. VS Code / Cline
-            if is_all || target == "vscode" {
+            if is_all || target == InitTarget::VsCode {
                 let vscode_dir = workspace.join(".vscode");
                 std::fs::create_dir_all(&vscode_dir)?;
                 let vscode_mcp = vscode_dir.join("mcp.json");
@@ -662,7 +703,7 @@ fn main() -> Result<()> {
             }
 
             // 8. Antigravity
-            if is_all || target == "antigravity" {
+            if is_all || target == InitTarget::Antigravity {
                 let ag_mcp = workspace.join("mcp_config.json");
                 if force || !ag_mcp.exists() {
                     std::fs::write(&ag_mcp, &mcp_str)?;
@@ -815,6 +856,28 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+// TOML basic strings cannot contain raw quotes, backslashes, or control
+// characters; escape them so any valid path round-trips through the config.
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn parse_slice_intent(intent: &str) -> Result<SliceIntent> {

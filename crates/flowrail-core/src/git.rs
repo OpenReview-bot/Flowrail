@@ -149,13 +149,14 @@ impl GitStatusResolver {
                     GitFileStatus::Clean
                 };
 
+                // Cache keys are workspace-relative; entries outside the workspace
+                // must be skipped or their repo-relative path can collide with a local one.
                 let full_path = workdir.join(path_str);
-                let rel_to_workspace = match full_path.strip_prefix(workspace_root) {
-                    Ok(rel) => rel.to_string_lossy().to_string(),
-                    Err(_) => path_str.to_string(),
+                let Ok(rel) = full_path.strip_prefix(workspace_root) else {
+                    continue;
                 };
 
-                map.insert(rel_to_workspace, status);
+                map.insert(rel.to_string_lossy().to_string(), status);
             }
         }
 
@@ -201,6 +202,15 @@ impl GitStatusResolver {
             return Vec::new();
         };
 
+        // Targets are workspace-relative but diff paths are repo-root-relative; resolve the workspace prefix once so both sides share one coordinate system.
+        let Some(workdir) = repo.workdir() else {
+            return Vec::new();
+        };
+        let prefix = workspace_root
+            .strip_prefix(workdir)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+
         let mut revwalk = match repo.revwalk() {
             Ok(rw) => rw,
             Err(_) => return Vec::new(),
@@ -209,8 +219,16 @@ impl GitStatusResolver {
         let _ = revwalk.push_head();
         let _ = revwalk.set_sorting(git2::Sort::TIME);
 
-        let target_set: std::collections::HashSet<&str> =
-            target_files.iter().map(|s| s.as_str()).collect();
+        let target_set: std::collections::HashSet<String> = target_files
+            .iter()
+            .map(|t| {
+                if prefix.is_empty() {
+                    t.clone()
+                } else {
+                    format!("{prefix}/{t}")
+                }
+            })
+            .collect();
         if target_set.is_empty() {
             return Vec::new();
         }
@@ -274,13 +292,19 @@ impl GitStatusResolver {
         let mut results: Vec<CoChangeCoupling> = co_change_counts
             .into_iter()
             .filter(|(_, count)| *count >= min_co_changes)
-            .map(|(file_path, count)| {
+            .filter_map(|(file_path, count)| {
+                // Report workspace-relative paths; files outside the workspace have no such representation and stay out of scope.
+                let file_path = if prefix.is_empty() {
+                    file_path
+                } else {
+                    file_path.strip_prefix(&format!("{prefix}/"))?.to_string()
+                };
                 let conf = (count * 100) / target_commit_count;
-                CoChangeCoupling {
+                Some(CoChangeCoupling {
                     file_path,
                     co_change_count: count,
                     confidence_percentage: conf,
-                }
+                })
             })
             .collect();
 
