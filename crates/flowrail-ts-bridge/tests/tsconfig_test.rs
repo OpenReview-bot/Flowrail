@@ -116,6 +116,118 @@ fn test_tsconfig_path_alias_resolution() {
 }
 
 #[test]
+fn test_strip_trailing_commas_preserves_string_contents() {
+    let jsonc = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "note": "comma before brace ,} and bracket ,] stay",
+            "esc": "a\",} still string",
+            "paths": {
+                "@/*": ["src/*",],
+            },
+        },
+    }"#;
+
+    let clean =
+        TsConfigResolver::strip_trailing_commas(&TsConfigResolver::strip_jsonc_comments(jsonc));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&clean).expect("Should parse JSONC with trailing commas");
+    assert_eq!(
+        parsed["compilerOptions"]["note"].as_str(),
+        Some("comma before brace ,} and bracket ,] stay")
+    );
+    assert_eq!(
+        parsed["compilerOptions"]["esc"].as_str(),
+        Some("a\",} still string")
+    );
+    assert_eq!(
+        parsed["compilerOptions"]["paths"]["@/*"][0].as_str(),
+        Some("src/*")
+    );
+}
+
+#[test]
+fn test_tsconfig_trailing_commas_match_strict_equivalent() {
+    let base = std::env::temp_dir().join(format!("flowrail_test_trailing_{}", std::process::id()));
+    let strict_dir = base.join("strict");
+    let jsonc_dir = base.join("jsonc");
+    let _ = fs::remove_dir_all(&base);
+
+    for dir in [&strict_dir, &jsonc_dir] {
+        fs::create_dir_all(dir.join("src/modules/payment")).unwrap();
+        fs::write(
+            dir.join("src/modules/payment/payment.service.ts"),
+            "export class PaymentService { charge() {} }",
+        )
+        .unwrap();
+    }
+
+    let strict_tsconfig = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"],
+                "@payment/*": ["src/modules/payment/*"]
+            }
+        }
+    }"#;
+    fs::write(strict_dir.join("tsconfig.json"), strict_tsconfig).unwrap();
+
+    // Same config as JSONC: comments and trailing commas everywhere TypeScript allows them.
+    let jsonc_tsconfig = r#"{
+        // project config
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"],
+                "@payment/*": ["src/modules/payment/*"],
+            },
+        },
+    }"#;
+    fs::write(jsonc_dir.join("tsconfig.json"), jsonc_tsconfig).unwrap();
+
+    let strict =
+        TsConfigResolver::load_from_workspace(&strict_dir).expect("strict tsconfig should load");
+    let jsonc = TsConfigResolver::load_from_workspace(&jsonc_dir)
+        .expect("trailing-comma tsconfig should load");
+
+    assert_eq!(jsonc.base_url, strict.base_url);
+    assert_eq!(jsonc.paths, strict.paths);
+
+    let importing_file = Path::new("src/app.ts");
+    let from_jsonc = jsonc.resolve_module(&jsonc_dir, importing_file, "@payment/payment.service");
+    assert_eq!(
+        from_jsonc,
+        strict.resolve_module(&strict_dir, importing_file, "@payment/payment.service")
+    );
+    assert_eq!(
+        from_jsonc,
+        Some(std::path::PathBuf::from(
+            "src/modules/payment/payment.service.ts"
+        ))
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_malformed_tsconfig_yields_no_resolver() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("flowrail_test_malformed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.json"),
+        "{ \"compilerOptions\": { \"paths\": { ",
+    )
+    .unwrap();
+
+    assert!(TsConfigResolver::load_from_workspace(&tmp_dir).is_none());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
 fn test_clean_specifier_protocols_and_aliases() {
     assert_eq!(
         TsConfigResolver::clean_specifier("npm:@ecommerce/core@^1.0.0"),
@@ -282,6 +394,154 @@ fn test_root_relative_specifier_resolution() {
         .resolve_module(&tmp_dir, importing_file, "/src/components/button")
         .expect("Root-relative import should resolve inside workspace");
     assert_eq!(resolved, Path::new("src/components/button.tsx"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_exact_path_alias_beats_wildcard() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("flowrail_test_alias_exact_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src")).unwrap();
+
+    // Issue #60 fixture: "@/*" -> "src/*" and "@/util" -> "special.ts", both candidates on disk.
+    let tsconfig_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"],
+                "@/util": ["special.ts"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), tsconfig_content).unwrap();
+    fs::write(tmp_dir.join("src/util.ts"), "export const viaWildcard = 1;").unwrap();
+    fs::write(tmp_dir.join("special.ts"), "export const viaExact = 2;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let importing_file = Path::new("src/main.ts");
+
+    // TypeScript resolves the exact alias, never the wildcard.
+    let resolved = resolver
+        .resolve_module(&tmp_dir, importing_file, "@/util")
+        .expect("Should resolve @/util");
+    assert_eq!(resolved, Path::new("special.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_more_specific_wildcard_alias_wins() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_alias_specific_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
+    fs::create_dir_all(tmp_dir.join("lib")).unwrap();
+
+    let tsconfig_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"],
+                "@/lib/*": ["lib/*"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), tsconfig_content).unwrap();
+    fs::write(tmp_dir.join("src/lib/util.ts"), "export const generic = 1;").unwrap();
+    fs::write(tmp_dir.join("lib/util.ts"), "export const specific = 2;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let importing_file = Path::new("src/main.ts");
+
+    // TypeScript picks the wildcard with the longest prefix ("@/lib/" over "@/").
+    let resolved = resolver
+        .resolve_module(&tmp_dir, importing_file, "@/lib/util")
+        .expect("Should resolve @/lib/util");
+    assert_eq!(resolved, Path::new("lib/util.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_path_alias_target_order_and_fallback_preserved() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_alias_fallback_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src")).unwrap();
+
+    let tsconfig_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"],
+                "@/util": ["missing.ts", "special.ts"],
+                "@/thing": ["gone.ts"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), tsconfig_content).unwrap();
+    fs::write(tmp_dir.join("src/util.ts"), "export const viaWildcard = 1;").unwrap();
+    fs::write(tmp_dir.join("special.ts"), "export const viaExact = 2;").unwrap();
+    fs::write(tmp_dir.join("src/thing.ts"), "export const thing = 3;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let importing_file = Path::new("src/main.ts");
+
+    // Within the winning exact pattern, targets are probed in declaration order.
+    let resolved = resolver
+        .resolve_module(&tmp_dir, importing_file, "@/util")
+        .expect("Should resolve @/util via second exact target");
+    assert_eq!(resolved, Path::new("special.ts"));
+
+    // When the exact pattern's only target is missing, the wildcard still applies.
+    let resolved = resolver
+        .resolve_module(&tmp_dir, importing_file, "@/thing")
+        .expect("Should resolve @/thing via wildcard fallback");
+    assert_eq!(resolved, Path::new("src/thing.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_package_prefix_longest_match_priority() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("flowrail_test_pkg_priority_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    // Packages: @org/core and @org/core-utils
+    fs::create_dir_all(tmp_dir.join("packages/core/src")).unwrap();
+    fs::create_dir_all(tmp_dir.join("packages/core-utils/src")).unwrap();
+
+    let core_pkg = r#"{"name": "@org/core", "main": "./src/index.ts"}"#;
+    fs::write(tmp_dir.join("packages/core/package.json"), core_pkg).unwrap();
+    fs::write(
+        tmp_dir.join("packages/core/src/index.ts"),
+        "export const core = 1;",
+    )
+    .unwrap();
+
+    let utils_pkg = r#"{"name": "@org/core-utils", "main": "./src/index.ts"}"#;
+    fs::write(tmp_dir.join("packages/core-utils/package.json"), utils_pkg).unwrap();
+    fs::write(
+        tmp_dir.join("packages/core-utils/src/index.ts"),
+        "export const utils = 2;",
+    )
+    .unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).unwrap();
+    let importing_file = Path::new("apps/web/index.ts");
+
+    // Subpath or exact import to @org/core-utils must match @org/core-utils, not @org/core
+    let res = resolver
+        .resolve_module(&tmp_dir, importing_file, "@org/core-utils")
+        .expect("Should resolve @org/core-utils");
+    assert_eq!(res, Path::new("packages/core-utils/src/index.ts"));
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
@@ -563,44 +823,6 @@ fn test_tsconfig_extends_missing_target_keeps_own_options() {
         .resolve_module(&tmp_dir, Path::new("src/app.ts"), "@/lib/util")
         .expect("Should still resolve with own paths when the extends target is missing");
     assert_eq!(resolved, Path::new("src/lib/util.ts"));
-
-    let _ = fs::remove_dir_all(&tmp_dir);
-}
-
-#[test]
-fn test_package_prefix_longest_match_priority() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("flowrail_test_pkg_priority_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-
-    // Packages: @org/core and @org/core-utils
-    fs::create_dir_all(tmp_dir.join("packages/core/src")).unwrap();
-    fs::create_dir_all(tmp_dir.join("packages/core-utils/src")).unwrap();
-
-    let core_pkg = r#"{"name": "@org/core", "main": "./src/index.ts"}"#;
-    fs::write(tmp_dir.join("packages/core/package.json"), core_pkg).unwrap();
-    fs::write(
-        tmp_dir.join("packages/core/src/index.ts"),
-        "export const core = 1;",
-    )
-    .unwrap();
-
-    let utils_pkg = r#"{"name": "@org/core-utils", "main": "./src/index.ts"}"#;
-    fs::write(tmp_dir.join("packages/core-utils/package.json"), utils_pkg).unwrap();
-    fs::write(
-        tmp_dir.join("packages/core-utils/src/index.ts"),
-        "export const utils = 2;",
-    )
-    .unwrap();
-
-    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).unwrap();
-    let importing_file = Path::new("apps/web/index.ts");
-
-    // Subpath or exact import to @org/core-utils must match @org/core-utils, not @org/core
-    let res = resolver
-        .resolve_module(&tmp_dir, importing_file, "@org/core-utils")
-        .expect("Should resolve @org/core-utils");
-    assert_eq!(res, Path::new("packages/core-utils/src/index.ts"));
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

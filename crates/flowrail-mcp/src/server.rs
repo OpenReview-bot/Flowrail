@@ -7,6 +7,61 @@ pub struct McpStdioServer {
     engine: CorridorMcpEngine,
 }
 
+/// Centralized JSON-RPC error response construction.
+fn error_response(id: Value, code: i64, message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+struct RequestEnvelope {
+    id: Value,
+    is_notification: bool,
+    method: String,
+    params: Value,
+}
+
+/// Validates the JSON-RPC 2.0 envelope before dispatch; on failure returns the -32600 response to send.
+fn validate_envelope(req: &Value) -> Result<RequestEnvelope, Value> {
+    let invalid = |id: Value, message: &str| Err(error_response(id, -32600, message.to_string()));
+
+    let Some(obj) = req.as_object() else {
+        return invalid(
+            Value::Null,
+            "Invalid Request: request must be a JSON object",
+        );
+    };
+
+    // An id of any other type cannot be echoed back, so the error id stays null.
+    let (id, is_notification) = match obj.get("id") {
+        None => (Value::Null, true),
+        Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => (v.clone(), false),
+        Some(_) => {
+            return invalid(
+                Value::Null,
+                "Invalid Request: id must be a string, number or null",
+            );
+        }
+    };
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return invalid(id, "Invalid Request: jsonrpc must be \"2.0\"");
+    }
+
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return invalid(id, "Invalid Request: method must be a string");
+    };
+
+    Ok(RequestEnvelope {
+        id,
+        is_notification,
+        method: method.to_string(),
+        params: obj.get("params").cloned().unwrap_or_else(|| json!({})),
+    })
+}
+
 impl McpStdioServer {
     pub fn new(engine: CorridorMcpEngine) -> Self {
         Self { engine }
@@ -14,9 +69,12 @@ impl McpStdioServer {
 
     pub fn run_stdio_loop(&mut self) -> Result<()> {
         let stdin = io::stdin();
-        let mut stdout = io::stdout();
+        let stdout = io::stdout();
+        self.run_loop(stdin.lock(), stdout)
+    }
 
-        for line in stdin.lock().lines() {
+    pub fn run_loop<R: BufRead, W: Write>(&mut self, reader: R, mut writer: W) -> Result<()> {
+        for line in reader.lines() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
@@ -25,26 +83,31 @@ impl McpStdioServer {
             let req: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
-                    let err_resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": null,
-                        "error": { "code": -32700, "message": format!("Parse error: {}", e) }
-                    });
-                    writeln!(stdout, "{}", err_resp)?;
-                    stdout.flush()?;
+                    let err_resp =
+                        error_response(Value::Null, -32700, format!("Parse error: {}", e));
+                    writeln!(writer, "{}", err_resp)?;
+                    writer.flush()?;
                     continue;
                 }
             };
 
-            let id = req.get("id").cloned().unwrap_or(Value::Null);
-            let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let envelope = match validate_envelope(&req) {
+                Ok(env) => env,
+                Err(err_resp) => {
+                    writeln!(writer, "{}", err_resp)?;
+                    writer.flush()?;
+                    continue;
+                }
+            };
 
-            if method.starts_with("notifications/") {
+            // Notifications never receive a response and are not dispatched.
+            if envelope.is_notification || envelope.method.starts_with("notifications/") {
                 continue;
             }
 
-            let response = match method {
+            let id = envelope.id;
+            let params = envelope.params;
+            let response = match envelope.method.as_str() {
                 "initialize" => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -56,6 +119,12 @@ impl McpStdioServer {
                             "version": env!("CARGO_PKG_VERSION")
                         }
                     }
+                }),
+                // Base-protocol liveness check: empty result, id echoed back.
+                "ping" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {}
                 }),
                 "tools/list" => json!({
                     "jsonrpc": "2.0",
@@ -88,15 +157,11 @@ impl McpStdioServer {
                         }),
                     }
                 }
-                _ => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32601, "message": format!("Method not found: {}", method) }
-                }),
+                _ => error_response(id, -32601, format!("Method not found: {}", envelope.method)),
             };
 
-            writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
-            stdout.flush()?;
+            writeln!(writer, "{}", serde_json::to_string(&response)?)?;
+            writer.flush()?;
         }
 
         Ok(())

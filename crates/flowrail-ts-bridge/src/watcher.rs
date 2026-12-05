@@ -39,7 +39,8 @@ impl BackgroundWatcher {
                 for (path, mtime) in &current {
                     match snapshot.get(path) {
                         Some(old_mtime) => {
-                            if mtime > old_mtime {
+                            // Inequality, not ordering: restores/copies can move mtime backward
+                            if mtime != old_mtime {
                                 let _ = tx.send(WatcherEvent::Modified(path.clone()));
                             }
                         }
