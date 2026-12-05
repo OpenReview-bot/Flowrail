@@ -2,6 +2,7 @@
 name = "flowrail-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Core graph models, DAG algorithms, and blast radius calculator for Flowrail"
