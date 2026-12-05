@@ -365,3 +365,41 @@ export function report(amount: number): number { return checkout(amount) + 1; }\
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_same_name_interface_and_value_preserves_contract_role() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "flowrail_same_name_type_value_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let model_path = temp_dir.join("src/model.ts");
+    fs::write(
+        &model_path,
+        "export interface Item { id: number }\nexport const Item = (id: number): Item => ({ id });\n",
+    )
+    .unwrap();
+
+    let mut graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+    let idx = graph.symbol_to_index["src/model.ts#Item"];
+    assert_eq!(
+        graph.graph[idx].role,
+        flowrail_core::graph::NodeRole::ContractDefinition,
+        "Value declaration with the same name must not overwrite ContractDefinition"
+    );
+    assert_eq!(graph.graph[idx].line_range, (1, 1));
+
+    ScipGraphBuilder::update_file_in_graph(&mut graph, &model_path, &temp_dir)
+        .expect("Should incrementally update file in graph");
+    let idx = graph.symbol_to_index["src/model.ts#Item"];
+    assert_eq!(
+        graph.graph[idx].role,
+        flowrail_core::graph::NodeRole::ContractDefinition,
+        "Incremental update must also preserve ContractDefinition for same-named type/value"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
