@@ -6,6 +6,7 @@ use oxc_ast::ast::{Declaration, ImportDeclarationSpecifier, ImportOrExportKind, 
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -130,9 +131,22 @@ impl TsAstSlicer {
             ));
         }
 
+        // Names with body-less overload declarations expose only those
+        // declarations; their implementation signature is not callable.
+        let mut overloaded: HashSet<&str> = HashSet::new();
+        for stmt in &ret.program.body {
+            if let Statement::ExportNamedDeclaration(export_decl) = stmt
+                && let Some(Declaration::FunctionDeclaration(func)) = &export_decl.declaration
+                && func.body.is_none()
+                && let Some(id) = &func.id
+            {
+                overloaded.insert(id.name.as_str());
+            }
+        }
+
         let mut contracts = Vec::new();
         for stmt in &ret.program.body {
-            collect_statement_contracts(stmt, source_text, &mut contracts);
+            collect_statement_contracts(stmt, source_text, &mut contracts, &overloaded);
         }
 
         Ok(contracts)
@@ -475,6 +489,7 @@ fn collect_statement_contracts(
     stmt: &Statement,
     source_text: &str,
     contracts: &mut Vec<ExportedSymbolContract>,
+    overloaded: &HashSet<&str>,
 ) {
     match stmt {
         Statement::ExportNamedDeclaration(export_decl) => {
@@ -489,7 +504,14 @@ fn collect_statement_contracts(
                     contracts.push(extract_type_alias_contract(alias, source_text));
                 }
                 Declaration::FunctionDeclaration(func) => {
-                    contracts.extend(extract_function_contract(func, source_text));
+                    let is_overload_impl = func.body.is_some()
+                        && func
+                            .id
+                            .as_ref()
+                            .is_some_and(|id| overloaded.contains(id.name.as_str()));
+                    if !is_overload_impl {
+                        contracts.extend(extract_function_contract(func, source_text));
+                    }
                 }
                 Declaration::ClassDeclaration(cls) => {
                     contracts.extend(extract_class_contract(cls, source_text));

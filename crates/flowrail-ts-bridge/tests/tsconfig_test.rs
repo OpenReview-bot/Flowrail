@@ -287,6 +287,116 @@ fn test_root_relative_specifier_resolution() {
 }
 
 #[test]
+fn test_exact_path_alias_beats_wildcard() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("flowrail_test_alias_exact_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src")).unwrap();
+
+    // Issue #60 fixture: "@/*" -> "src/*" and "@/util" -> "special.ts", both candidates on disk.
+    let tsconfig_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"],
+                "@/util": ["special.ts"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), tsconfig_content).unwrap();
+    fs::write(tmp_dir.join("src/util.ts"), "export const viaWildcard = 1;").unwrap();
+    fs::write(tmp_dir.join("special.ts"), "export const viaExact = 2;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let importing_file = Path::new("src/main.ts");
+
+    // TypeScript resolves the exact alias, never the wildcard.
+    let resolved = resolver
+        .resolve_module(&tmp_dir, importing_file, "@/util")
+        .expect("Should resolve @/util");
+    assert_eq!(resolved, Path::new("special.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_more_specific_wildcard_alias_wins() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_alias_specific_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
+    fs::create_dir_all(tmp_dir.join("lib")).unwrap();
+
+    let tsconfig_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"],
+                "@/lib/*": ["lib/*"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), tsconfig_content).unwrap();
+    fs::write(tmp_dir.join("src/lib/util.ts"), "export const generic = 1;").unwrap();
+    fs::write(tmp_dir.join("lib/util.ts"), "export const specific = 2;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let importing_file = Path::new("src/main.ts");
+
+    // TypeScript picks the wildcard with the longest prefix ("@/lib/" over "@/").
+    let resolved = resolver
+        .resolve_module(&tmp_dir, importing_file, "@/lib/util")
+        .expect("Should resolve @/lib/util");
+    assert_eq!(resolved, Path::new("lib/util.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_path_alias_target_order_and_fallback_preserved() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_alias_fallback_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src")).unwrap();
+
+    let tsconfig_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"],
+                "@/util": ["missing.ts", "special.ts"],
+                "@/thing": ["gone.ts"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), tsconfig_content).unwrap();
+    fs::write(tmp_dir.join("src/util.ts"), "export const viaWildcard = 1;").unwrap();
+    fs::write(tmp_dir.join("special.ts"), "export const viaExact = 2;").unwrap();
+    fs::write(tmp_dir.join("src/thing.ts"), "export const thing = 3;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let importing_file = Path::new("src/main.ts");
+
+    // Within the winning exact pattern, targets are probed in declaration order.
+    let resolved = resolver
+        .resolve_module(&tmp_dir, importing_file, "@/util")
+        .expect("Should resolve @/util via second exact target");
+    assert_eq!(resolved, Path::new("special.ts"));
+
+    // When the exact pattern's only target is missing, the wildcard still applies.
+    let resolved = resolver
+        .resolve_module(&tmp_dir, importing_file, "@/thing")
+        .expect("Should resolve @/thing via wildcard fallback");
+    assert_eq!(resolved, Path::new("src/thing.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
 fn test_package_prefix_longest_match_priority() {
     let tmp_dir =
         std::env::temp_dir().join(format!("flowrail_test_pkg_priority_{}", std::process::id()));
