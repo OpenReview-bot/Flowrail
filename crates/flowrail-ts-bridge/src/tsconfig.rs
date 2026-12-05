@@ -12,6 +12,17 @@ pub struct WorkspacePackage {
     pub exports: HashMap<String, String>,
 }
 
+/// Compiler options made effective by resolving a tsconfig `extends` chain.
+/// Relative values are rebased to absolute directories at load time so each
+/// option keeps the origin semantics tsc gives it: it resolves against the
+/// directory of the config file that declared it.
+#[derive(Debug, Default)]
+struct EffectiveOptions {
+    base_url: Option<PathBuf>,
+    /// Path alias targets plus the absolute directory they are relative to.
+    paths: Option<(HashMap<String, Vec<String>>, PathBuf)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TsConfigResolver {
     pub base_url: Option<String>,
@@ -20,38 +31,44 @@ pub struct TsConfigResolver {
 }
 
 impl TsConfigResolver {
-    /// Loads tsconfig.json and discovers all monorepo workspace packages from workspace_root,
-    /// safely stripping comments and trailing commas (jsonc support) and indexing package.json manifests.
+    /// Loads tsconfig.json (resolving its `extends` chain) and discovers all monorepo
+    /// workspace packages from workspace_root, safely stripping comments and trailing
+    /// commas (jsonc support) and indexing package.json manifests.
     pub fn load_from_workspace(workspace_root: &Path) -> Option<Self> {
         let mut resolver = Self::default();
         let mut has_config = false;
 
         let tsconfig_path = workspace_root.join("tsconfig.json");
         if tsconfig_path.exists()
-            && let Ok(content) = fs::read_to_string(&tsconfig_path)
+            && let Some(effective) = Self::load_effective_options(&tsconfig_path, &mut Vec::new())
         {
-            let clean_json = Self::strip_trailing_commas(&Self::strip_jsonc_comments(&content));
-            if let Ok(parsed) = serde_json::from_str::<Value>(&clean_json) {
-                has_config = true;
-                if let Some(compiler_options) = parsed.get("compilerOptions") {
-                    resolver.base_url = compiler_options
-                        .get("baseUrl")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-
-                    if let Some(paths_obj) =
-                        compiler_options.get("paths").and_then(|v| v.as_object())
-                    {
-                        for (pattern, targets) in paths_obj {
-                            if let Some(targets_arr) = targets.as_array() {
-                                let list: Vec<String> = targets_arr
-                                    .iter()
-                                    .filter_map(|t| t.as_str().map(|s| s.to_string()))
-                                    .collect();
-                                resolver.paths.insert(pattern.clone(), list);
-                            }
-                        }
-                    }
+            has_config = true;
+            let root_abs = Self::normalize_absolute(workspace_root);
+            if let Some(base_abs) = &effective.base_url {
+                resolver.base_url = Some(
+                    Self::relative_path(&root_abs, base_abs)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            if let Some((paths, paths_base)) = &effective.paths {
+                // resolve_module joins targets onto the effective baseUrl dir,
+                // so rebase inherited targets onto that same dir.
+                let join_base = effective
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| root_abs.clone());
+                for (pattern, targets) in paths {
+                    let rebased: Vec<String> = targets
+                        .iter()
+                        .map(|target| {
+                            let target_abs = Self::normalize_absolute(&paths_base.join(target));
+                            Self::relative_path(&join_base, &target_abs)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .collect();
+                    resolver.paths.insert(pattern.clone(), rebased);
                 }
             }
         }
@@ -63,6 +80,188 @@ impl TsConfigResolver {
         }
 
         if has_config { Some(resolver) } else { None }
+    }
+
+    /// Loads a tsconfig file and resolves its `extends` chain (string or array,
+    /// later entries win) into effective compiler options. Returns None when the
+    /// file itself cannot be read or parsed; a missing or cyclic extends entry
+    /// only skips that entry, with a tracing diagnostic.
+    fn load_effective_options(
+        config_path: &Path,
+        chain: &mut Vec<PathBuf>,
+    ) -> Option<EffectiveOptions> {
+        let identity = Self::normalize_absolute(config_path);
+        if chain.contains(&identity) {
+            tracing::warn!(
+                "tsconfig extends cycle detected at {}; ignoring the cyclic entry",
+                config_path.display()
+            );
+            return Some(EffectiveOptions::default());
+        }
+        let content = match fs::read_to_string(config_path) {
+            Ok(content) => content,
+            Err(err) => {
+                tracing::warn!("failed to read tsconfig {}: {err}", config_path.display());
+                return None;
+            }
+        };
+        let clean_json = Self::strip_trailing_commas(&Self::strip_jsonc_comments(&content));
+        let parsed: Value = match serde_json::from_str(&clean_json) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!("failed to parse tsconfig {}: {err}", config_path.display());
+                return None;
+            }
+        };
+
+        let config_dir = config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        chain.push(identity);
+        let mut effective = EffectiveOptions::default();
+        for spec in Self::extends_specs(&parsed) {
+            match Self::resolve_extends(&config_dir, &spec) {
+                Some(base_path) => {
+                    if let Some(base) = Self::load_effective_options(&base_path, chain) {
+                        if base.base_url.is_some() {
+                            effective.base_url = base.base_url;
+                        }
+                        if base.paths.is_some() {
+                            effective.paths = base.paths;
+                        }
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        "tsconfig extends target '{spec}' referenced from {} was not found",
+                        config_path.display()
+                    );
+                }
+            }
+        }
+        chain.pop();
+
+        if let Some(compiler_options) = parsed.get("compilerOptions") {
+            if let Some(base_url) = compiler_options.get("baseUrl").and_then(|v| v.as_str()) {
+                effective.base_url = Some(Self::normalize_absolute(&config_dir.join(base_url)));
+            }
+            if let Some(paths_obj) = compiler_options.get("paths").and_then(|v| v.as_object()) {
+                let mut paths = HashMap::new();
+                for (pattern, targets) in paths_obj {
+                    if let Some(targets_arr) = targets.as_array() {
+                        let list: Vec<String> = targets_arr
+                            .iter()
+                            .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                            .collect();
+                        paths.insert(pattern.clone(), list);
+                    }
+                }
+                // Paths resolve against the baseUrl in force for the config that
+                // declares them, else against that config's own directory.
+                let paths_base = effective
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| Self::normalize_absolute(&config_dir));
+                effective.paths = Some((paths, paths_base));
+            }
+        }
+
+        Some(effective)
+    }
+
+    fn extends_specs(parsed: &Value) -> Vec<String> {
+        match parsed.get("extends") {
+            Some(Value::String(spec)) => vec![spec.clone()],
+            Some(Value::Array(specs)) => specs
+                .iter()
+                .filter_map(|s| s.as_str().map(|s| s.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Resolves an `extends` specifier the way tsc does: relative specifiers
+    /// against the declaring config's directory, bare specifiers through
+    /// node_modules lookup walking up from that directory.
+    fn resolve_extends(config_dir: &Path, spec: &str) -> Option<PathBuf> {
+        let spec_path = Path::new(spec);
+        if spec.starts_with('.') || spec_path.is_absolute() {
+            let candidate = if spec_path.is_absolute() {
+                spec_path.to_path_buf()
+            } else {
+                config_dir.join(spec_path)
+            };
+            return Self::probe_config_file(&candidate);
+        }
+        let mut dir = Some(config_dir);
+        while let Some(current) = dir {
+            if let Some(found) = Self::probe_config_file(&current.join("node_modules").join(spec)) {
+                return Some(found);
+            }
+            dir = current.parent();
+        }
+        None
+    }
+
+    fn probe_config_file(candidate: &Path) -> Option<PathBuf> {
+        if candidate.is_file() {
+            return Some(candidate.to_path_buf());
+        }
+        // tsc appends the .json extension when the specifier omits it.
+        let mut with_json = candidate.as_os_str().to_owned();
+        with_json.push(".json");
+        let with_json = PathBuf::from(with_json);
+        if with_json.is_file() {
+            return Some(with_json);
+        }
+        None
+    }
+
+    /// Normalizes a path to absolute form, resolving `.`/`..` components
+    /// lexically (unlike normalize_path, the root component is preserved).
+    fn normalize_absolute(p: &Path) -> PathBuf {
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        };
+        let mut out = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c.as_os_str()),
+            }
+        }
+        out
+    }
+
+    /// Expresses `target` relative to the directory `base` (both absolute and
+    /// normalized), using `..` segments where the paths diverge.
+    fn relative_path(base: &Path, target: &Path) -> PathBuf {
+        let base_parts: Vec<std::path::Component> = base.components().collect();
+        let target_parts: Vec<std::path::Component> = target.components().collect();
+        let mut common = 0;
+        while common < base_parts.len()
+            && common < target_parts.len()
+            && base_parts[common] == target_parts[common]
+        {
+            common += 1;
+        }
+        let mut out = PathBuf::new();
+        for _ in common..base_parts.len() {
+            out.push("..");
+        }
+        for part in &target_parts[common..] {
+            out.push(part.as_os_str());
+        }
+        if out.as_os_str().is_empty() {
+            out.push(".");
+        }
+        out
     }
 
     /// Discovers all workspace packages defined across a monorepo by scanning for package.json

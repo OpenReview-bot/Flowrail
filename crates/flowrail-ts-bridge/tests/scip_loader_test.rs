@@ -1,8 +1,9 @@
-use flowrail_core::graph::{CodebaseGraph, EdgeKind, NodeRole};
+use flowrail_core::graph::{CodebaseGraph, EdgeConfidence, EdgeKind, NodeRole};
 use flowrail_core::pruning::PruningConfig;
 use flowrail_core::slicer::{CorridorSlicer, SliceIntent};
 use flowrail_ts_bridge::scip_loader::ScipGraphBuilder;
 use std::fs;
+use std::path::PathBuf;
 
 fn edge_between(graph: &CodebaseGraph, from: &str, to: &str) -> Option<(EdgeKind, usize)> {
     let from_idx = graph.get_node_index(from)?;
@@ -540,6 +541,160 @@ fn test_collect_ts_files_returns_sorted_order() {
         })
         .collect();
     assert_eq!(rel, ["alpha.ts", "mid.tsx", "sub/beta.ts", "zeta.ts"]);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+fn edges_between(
+    graph: &CodebaseGraph,
+    from: &str,
+    to: &str,
+) -> Vec<(EdgeKind, EdgeConfidence, usize)> {
+    let from_idx = graph
+        .get_node_index(from)
+        .unwrap_or_else(|| panic!("missing node {from}"));
+    let to_idx = graph
+        .get_node_index(to)
+        .unwrap_or_else(|| panic!("missing node {to}"));
+    graph
+        .graph
+        .raw_edges()
+        .iter()
+        .filter(|e| e.source() == from_idx && e.target() == to_idx)
+        .map(|e| (e.weight.kind, e.weight.confidence, e.weight.call_site_line))
+        .collect()
+}
+
+fn write_fixture(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_ref_test_{}_{}", std::process::id(), tag));
+    let _ = fs::remove_dir_all(&temp_dir);
+    for (rel, code) in files {
+        let path = temp_dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, code).unwrap();
+    }
+    temp_dir
+}
+
+#[test]
+fn test_ast_fallback_no_edge_for_unused_import() {
+    let temp_dir = write_fixture(
+        "unused",
+        &[
+            ("src/a.ts", "export function foo(): number { return 42; }\n"),
+            (
+                "src/b.ts",
+                "import { foo } from \"./a\";\n\nexport function bar(): number { return 0; }\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    assert!(
+        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
+        "an import that is never referenced must not create an edge"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ast_fallback_no_edge_for_string_or_comment_mention() {
+    let temp_dir = write_fixture(
+        "textual",
+        &[
+            ("src/a.ts", "export function foo(): number { return 42; }\n"),
+            (
+                "src/b.ts",
+                "import { foo } from \"./a\";\n\nexport function bar(): string {\n    // foo does the real work elsewhere\n    return \"foo\";\n}\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    assert!(
+        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
+        "mentions inside comments and string literals must not create an edge"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ast_fallback_no_edge_for_shadowed_import_name() {
+    let temp_dir = write_fixture(
+        "shadowed",
+        &[
+            ("src/a.ts", "export function foo(): number { return 42; }\n"),
+            (
+                "src/b.ts",
+                "import { foo } from \"./a\";\n\nexport function bar(): number {\n    const foo = 7;\n    return foo;\n}\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    assert!(
+        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
+        "references to a shadowing local binding must not create an edge to the import"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ast_fallback_genuine_call_edge_uses_call_site() {
+    let temp_dir = write_fixture(
+        "realcall",
+        &[
+            ("src/a.ts", "export function foo(): number { return 42; }\n"),
+            (
+                "src/b.ts",
+                "import { foo } from \"./a\";\n\nexport function bar(): number {\n    const x = 1;\n    return foo() + x;\n}\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    let edges = edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo");
+    assert_eq!(
+        edges.len(),
+        1,
+        "a genuine call must create exactly one edge"
+    );
+    assert_eq!(edges[0].0, EdgeKind::Calls);
+    assert_eq!(edges[0].1, EdgeConfidence::Extracted);
+    assert_eq!(
+        edges[0].2, 5,
+        "call site must be the line of the actual call"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ast_fallback_type_only_use_is_type_reference() {
+    let temp_dir = write_fixture(
+        "typeuse",
+        &[
+            (
+                "src/widget.types.ts",
+                "export interface WidgetConfig {\n    size: number;\n}\n",
+            ),
+            (
+                "src/b.ts",
+                "import { WidgetConfig } from \"./widget.types\";\n\nexport function bar(cfg: WidgetConfig): number {\n    return cfg.size;\n}\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    let edges = edges_between(&graph, "src/b.ts#bar", "src/widget.types.ts#WidgetConfig");
+    assert_eq!(edges.len(), 1, "a type annotation use must create one edge");
+    assert_eq!(edges[0].0, EdgeKind::ReferencesType);
+    assert_eq!(edges[0].1, EdgeConfidence::Extracted);
+    assert_eq!(edges[0].2, 3, "call site must be the line of the type use");
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

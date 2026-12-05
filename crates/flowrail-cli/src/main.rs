@@ -134,6 +134,17 @@ enum ArtifactCommands {
     },
 }
 
+fn validate_workspace(workspace: &std::path::Path) -> Result<()> {
+    // Doctor must not silently turn an invalid workspace into an empty, "healthy" graph.
+    if !workspace.exists() {
+        anyhow::bail!("Workspace does not exist: {}", workspace.display());
+    }
+    if !workspace.is_dir() {
+        anyhow::bail!("Workspace is not a directory: {}", workspace.display());
+    }
+    Ok(())
+}
+
 fn load_graph(workspace: &std::path::Path) -> Result<flowrail_core::graph::CodebaseGraph> {
     if workspace == std::path::Path::new("/") {
         eprintln!("[flowrail] Workspace resolved to root ('/'). Skipping recursive AST scan.");
@@ -439,6 +450,7 @@ fn main() -> Result<()> {
             server.run_stdio_loop()?;
         }
         Commands::Doctor => {
+            validate_workspace(&workspace)?;
             let graph = load_graph(&workspace)?;
             let git_resolver = GitStatusResolver::new(workspace.clone());
             let statuses = git_resolver.get_all_statuses();
@@ -477,7 +489,13 @@ fn main() -> Result<()> {
             if let Some(p) = saved_path {
                 println!("Audit Artifact Saved: {}", p.display());
             }
-            println!("Health: All systems operational.");
+            if graph.node_count() == 0 {
+                println!(
+                    "Health: Workspace scanned, but no semantic nodes found (empty workspace)."
+                );
+            } else {
+                println!("Health: All systems operational.");
+            }
         }
         Commands::Init { target, force } => {
             let flowrail_dir = workspace.join(".flowrail");
