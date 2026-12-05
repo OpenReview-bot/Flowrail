@@ -250,6 +250,7 @@ impl ContractHasher {
     /// - Removing properties or parameters: BREAKING
     /// - Adding non-optional properties or required parameters: BREAKING
     /// - Adding optional properties (e.g. `foo?: string`) or optional parameters: COMPATIBLE
+    /// - Changing the member set of a non-object type alias: BREAKING (no property structure proves it safe)
     fn classify_symbol_change(
         name: &str,
         kind_before: ContractKind,
@@ -265,44 +266,9 @@ impl ContractHasher {
         }
 
         match kind_before {
-            ContractKind::Interface | ContractKind::TypeAlias => {
-                let props_before = Self::parse_interface_properties(sig_before);
-                let props_after = Self::parse_interface_properties(sig_after);
-
-                // Any removed property is breaking
-                for (prop, (opt_before, type_before)) in &props_before {
-                    if let Some((opt_after, type_after)) = props_after.get(prop) {
-                        if *opt_before && !opt_after {
-                            return Some(format!(
-                                "Optional property '{}' in interface '{}' became required",
-                                prop, name
-                            ));
-                        }
-                        if type_before != type_after {
-                            return Some(format!(
-                                "Property '{}' in interface '{}' changed type from '{}' to '{}'",
-                                prop, name, type_before, type_after
-                            ));
-                        }
-                    } else {
-                        return Some(format!(
-                            "Property '{}' was removed from interface '{}'",
-                            prop, name
-                        ));
-                    }
-                }
-
-                // Any newly added required property without '?' is breaking
-                for (prop, (opt_after, _)) in &props_after {
-                    if !props_before.contains_key(prop) && !opt_after {
-                        return Some(format!(
-                            "Required property '{}' was added to interface '{}' without optional marker",
-                            prop, name
-                        ));
-                    }
-                }
-
-                None
+            ContractKind::Interface => Self::classify_object_change(name, sig_before, sig_after),
+            ContractKind::TypeAlias => {
+                Self::classify_type_alias_change(name, sig_before, sig_after)
             }
             ContractKind::FunctionSignature => {
                 let (params_b, ret_b) = Self::parse_function_signature(sig_before);
@@ -358,6 +324,145 @@ impl ContractHasher {
                 Some(format!("Class '{}' public surface was modified", name))
             }
         }
+    }
+
+    fn classify_object_change(name: &str, sig_before: &str, sig_after: &str) -> Option<String> {
+        let props_before = Self::parse_interface_properties(sig_before);
+        let props_after = Self::parse_interface_properties(sig_after);
+
+        // Any removed property is breaking
+        for (prop, (opt_before, type_before)) in &props_before {
+            if let Some((opt_after, type_after)) = props_after.get(prop) {
+                if *opt_before && !opt_after {
+                    return Some(format!(
+                        "Optional property '{}' in interface '{}' became required",
+                        prop, name
+                    ));
+                }
+                if type_before != type_after {
+                    return Some(format!(
+                        "Property '{}' in interface '{}' changed type from '{}' to '{}'",
+                        prop, name, type_before, type_after
+                    ));
+                }
+            } else {
+                return Some(format!(
+                    "Property '{}' was removed from interface '{}'",
+                    prop, name
+                ));
+            }
+        }
+
+        // Any newly added required property without '?' is breaking
+        for (prop, (opt_after, _)) in &props_after {
+            if !props_before.contains_key(prop) && !opt_after {
+                return Some(format!(
+                    "Required property '{}' was added to interface '{}' without optional marker",
+                    prop, name
+                ));
+            }
+        }
+
+        None
+    }
+
+    fn classify_type_alias_change(name: &str, sig_before: &str, sig_after: &str) -> Option<String> {
+        let expr_before = Self::alias_type_expr(sig_before);
+        let expr_after = Self::alias_type_expr(sig_after);
+        let object_before = expr_before.starts_with('{');
+        let object_after = expr_after.starts_with('{');
+
+        if object_before && object_after {
+            return Self::classify_object_change(name, sig_before, sig_after);
+        }
+        if object_before != object_after {
+            return Some(format!(
+                "Type alias '{}' changed between object and non-object forms",
+                name
+            ));
+        }
+
+        // Non-object aliases expose no property structure to prove compatibility
+        // from, so any change to the union member set is breaking.
+        let members_before = Self::parse_union_members(expr_before);
+        let members_after = Self::parse_union_members(expr_after);
+
+        if members_before.iter().all(|m| members_after.contains(m))
+            && members_after.iter().all(|m| members_before.contains(m))
+        {
+            return None;
+        }
+        if members_before.len() == 1 && members_after.len() == 1 {
+            return Some(format!(
+                "Type alias '{}' changed type from '{}' to '{}'",
+                name, members_before[0], members_after[0]
+            ));
+        }
+        for member in &members_before {
+            if !members_after.contains(member) {
+                return Some(format!(
+                    "Union member '{}' was removed from type alias '{}'",
+                    member, name
+                ));
+            }
+        }
+        for member in &members_after {
+            if !members_before.contains(member) {
+                return Some(format!(
+                    "Union member '{}' was added to type alias '{}'",
+                    member, name
+                ));
+            }
+        }
+        None
+    }
+
+    /// Returns the type expression after the alias assignment `=`, skipping `=`
+    /// inside generic parameter lists (defaults) and the `>` of `=>`.
+    fn alias_type_expr(sig: &str) -> &str {
+        let bytes = sig.as_bytes();
+        let mut angle_depth = 0i32;
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'<' => angle_depth += 1,
+                b'>' => angle_depth -= 1,
+                b'=' if angle_depth == 0 && bytes.get(i + 1) != Some(&b'>') => {
+                    return sig[i + 1..].trim().trim_end_matches(';').trim();
+                }
+                _ => {}
+            }
+        }
+        sig.trim()
+    }
+
+    /// Splits a type expression into its top-level union members; `|` nested
+    /// inside brackets or string literals does not split.
+    fn parse_union_members(expr: &str) -> Vec<String> {
+        let mut members = Vec::new();
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        let mut start = 0;
+        for (i, c) in expr.char_indices() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' | ']' | '}' | '>' => depth -= 1,
+                '|' if depth == 0 => {
+                    members.push(expr[start..i].trim().to_string());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        members.push(expr[start..].trim().to_string());
+        members.retain(|m| !m.is_empty());
+        members
     }
 
     fn parse_interface_properties(sig: &str) -> HashMap<String, (bool, String)> {

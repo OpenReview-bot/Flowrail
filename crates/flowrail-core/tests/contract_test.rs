@@ -419,3 +419,157 @@ fn test_diff_surfaces_multiline_template_literal_property_is_breaking() {
         "Changed continuation inside a multiline template literal property type must be breaking"
     );
 }
+
+fn alias_contract(name: &str, sig: &str) -> Vec<ExportedSymbolContract> {
+    vec![ExportedSymbolContract {
+        symbol_name: name.to_string(),
+        kind: ContractKind::TypeAlias,
+        normalized_signature: sig.to_string(),
+        signature_hash: "".to_string(),
+    }]
+}
+
+#[test]
+fn test_type_alias_union_narrowing_is_breaking() {
+    let before = alias_contract("Status", "type Status = 'ready' | 'done'");
+    let after = alias_contract("Status", "type Status = 'ready'");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Removing a union member must not be classified as safely additive"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Breaking);
+    assert_eq!(diff.modified_symbols, vec!["Status".to_string()]);
+    assert!(
+        diff.breaking_reasons.iter().any(|r| r.contains("'done'")),
+        "Breaking reasons must mention the removed member: {:?}",
+        diff.breaking_reasons
+    );
+}
+
+#[test]
+fn test_type_alias_union_widening_is_breaking() {
+    let before = alias_contract("Status", "type Status = 'ready'");
+    let after = alias_contract("Status", "type Status = 'ready' | 'done'");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Adding a union member must be classified conservatively, not as safely additive"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Breaking);
+    assert!(
+        diff.breaking_reasons.iter().any(|r| r.contains("'done'")),
+        "Breaking reasons must mention the added member: {:?}",
+        diff.breaking_reasons
+    );
+}
+
+#[test]
+fn test_type_alias_primitive_substitution_is_breaking() {
+    let before = alias_contract("Id", "type Id = string");
+    let after = alias_contract("Id", "type Id = number");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Changing a primitive alias from string to number must be breaking"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Breaking);
+    assert!(
+        diff.breaking_reasons
+            .iter()
+            .any(|r| r.contains("string") && r.contains("number")),
+        "Breaking reasons must mention both types: {:?}",
+        diff.breaking_reasons
+    );
+}
+
+#[test]
+fn test_type_alias_generic_substitution_is_breaking() {
+    let before = alias_contract("Wrapper", "type Wrapper<T> = Array<T>");
+    let after = alias_contract("Wrapper", "type Wrapper<T> = Set<T>");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Changing a generic alias target must be classified conservatively"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Breaking);
+}
+
+#[test]
+fn test_type_alias_whitespace_only_change_is_cosmetic() {
+    let before = alias_contract("Status", "type Status = 'ready' | 'done'");
+    let after = alias_contract("Status", "type   Status   =\n  'ready'  |  'done'");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(
+        !diff.is_mutated,
+        "Whitespace-only alias change must not mutate the contract"
+    );
+    assert!(diff.modified_symbols.is_empty());
+    assert!(!diff.is_breaking);
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Cosmetic);
+}
+
+#[test]
+fn test_type_alias_union_reorder_is_not_breaking() {
+    let before = alias_contract("Status", "type Status = 'ready' | 'done'");
+    let after = alias_contract("Status", "type Status = 'done' | 'ready'");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        !diff.is_breaking,
+        "Reordering union members does not change the alias's type structure"
+    );
+    assert!(diff.breaking_reasons.is_empty());
+}
+
+#[test]
+fn test_type_alias_object_optional_property_stays_compatible() {
+    let before = alias_contract("Config", "type Config = { host: string; }");
+    let after = alias_contract("Config", "type Config = { host: string; port?: number; }");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        !diff.is_breaking,
+        "Adding an optional property to an object alias stays backward-compatible"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::CompatibleAdditive);
+}
+
+#[test]
+fn test_type_alias_object_required_property_is_breaking() {
+    let before = alias_contract("Config", "type Config = { host: string; }");
+    let after = alias_contract("Config", "type Config = { host: string; port: number; }");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Adding a required property to an object alias must stay breaking"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Breaking);
+}
+
+#[test]
+fn test_type_alias_object_to_primitive_is_breaking() {
+    let before = alias_contract("Shape", "type Shape = { x: string; }");
+    let after = alias_contract("Shape", "type Shape = string");
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Changing an alias between object and non-object forms must be breaking"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Breaking);
+}
