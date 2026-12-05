@@ -285,6 +285,174 @@ fn test_ast_slicer_extracts_method_level_line_ranges() {
 }
 
 #[test]
+fn test_default_export_function_param_type_change_is_breaking() {
+    let path = Path::new("test.ts");
+    let before = "export default function f(x: number) { return x; }";
+    let after = "export default function f(x: string) { return x; }";
+
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, before).unwrap();
+    assert_eq!(contracts_before.len(), 1);
+    assert_eq!(contracts_before[0].symbol_name, "default");
+
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, after).unwrap();
+    assert_eq!(contracts_after.len(), 1);
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(
+        diff.is_breaking,
+        "Changed default-export parameter type MUST be breaking: {:?}",
+        diff.breaking_reasons
+    );
+    assert!(diff.modified_symbols.contains(&"default".to_string()));
+}
+
+#[test]
+fn test_default_export_removal_is_detected() {
+    let path = Path::new("test.ts");
+    let before = r#"
+export function helper(): number { return 1; }
+export default function f(x: number) { return x; }
+"#;
+    let after = r#"
+export function helper(): number { return 1; }
+"#;
+
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(diff.is_breaking);
+    assert!(diff.removed_symbols.contains(&"default".to_string()));
+}
+
+#[test]
+fn test_anonymous_default_export_function_is_extracted_and_stable() {
+    let path = Path::new("test.ts");
+    let source = "export default function (x: number) { return x; }";
+    let changed = "export default function (x: string) { return x; }";
+
+    let contracts = TsAstSlicer::extract_exported_contracts(path, source).unwrap();
+    assert_eq!(contracts.len(), 1);
+    assert_eq!(contracts[0].symbol_name, "default");
+
+    let same = TsAstSlicer::extract_exported_contracts(path, source).unwrap();
+    let diff_same = flowrail_core::contract::ContractHasher::diff_surfaces(&contracts, &same);
+    assert!(!diff_same.is_mutated);
+
+    let contracts_changed = TsAstSlicer::extract_exported_contracts(path, changed).unwrap();
+    let diff_changed =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts, &contracts_changed);
+    assert!(diff_changed.is_breaking);
+}
+
+#[test]
+fn test_default_export_class_surface_mutation_detection() {
+    let path = Path::new("test.ts");
+    let before = r#"
+export default class TaxService {
+    calculate(amount: number): number {
+        return amount * 0.2;
+    }
+}
+"#;
+    let body_change_only = r#"
+export default class TaxService {
+    calculate(amount: number): number {
+        const rate = 0.2;
+        return amount * rate;
+    }
+}
+"#;
+    let signature_change = r#"
+export default class TaxService {
+    calculate(amount: string): number {
+        return 0;
+    }
+}
+"#;
+
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, before).unwrap();
+    assert_eq!(contracts_before.len(), 1);
+    assert_eq!(contracts_before[0].symbol_name, "default");
+
+    let contracts_body = TsAstSlicer::extract_exported_contracts(path, body_change_only).unwrap();
+    let diff_body =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_body);
+    assert!(
+        !diff_body.is_mutated,
+        "Method body edit should NOT mutate default-export class surface"
+    );
+
+    let contracts_sig = TsAstSlicer::extract_exported_contracts(path, signature_change).unwrap();
+    let diff_sig =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_sig);
+    assert!(diff_sig.is_mutated);
+    assert!(diff_sig.is_breaking);
+    assert!(diff_sig.modified_symbols.contains(&"default".to_string()));
+}
+
+#[test]
+fn test_anonymous_default_export_class_is_extracted() {
+    let path = Path::new("test.ts");
+    let source = "export default class { greet(name: string): string { return name; } }";
+
+    let contracts = TsAstSlicer::extract_exported_contracts(path, source).unwrap();
+    assert_eq!(contracts.len(), 1);
+    assert_eq!(contracts[0].symbol_name, "default");
+}
+
+#[test]
+fn test_default_export_local_rename_keeps_stable_contract() {
+    let path = Path::new("test.ts");
+
+    let fn_before = "export default function f(x: number) { return x; }";
+    let fn_after = "export default function g(x: number) { return x; }";
+    let fn_contracts_before = TsAstSlicer::extract_exported_contracts(path, fn_before).unwrap();
+    let fn_contracts_after = TsAstSlicer::extract_exported_contracts(path, fn_after).unwrap();
+    let fn_diff = flowrail_core::contract::ContractHasher::diff_surfaces(
+        &fn_contracts_before,
+        &fn_contracts_after,
+    );
+    assert!(
+        !fn_diff.is_mutated,
+        "Renaming the local name of a default-exported function MUST NOT change its contract"
+    );
+
+    let class_before = "export default class Foo { run(): void {} }";
+    let class_after = "export default class Bar { run(): void {} }";
+    let class_contracts_before =
+        TsAstSlicer::extract_exported_contracts(path, class_before).unwrap();
+    let class_contracts_after = TsAstSlicer::extract_exported_contracts(path, class_after).unwrap();
+    let class_diff = flowrail_core::contract::ContractHasher::diff_surfaces(
+        &class_contracts_before,
+        &class_contracts_after,
+    );
+    assert!(
+        !class_diff.is_mutated,
+        "Renaming the local name of a default-exported class MUST NOT change its contract"
+    );
+}
+
+#[test]
+fn test_default_export_expression_is_tracked() {
+    let path = Path::new("test.ts");
+    let before = "export default (x: number) => x;";
+    let after = "export default (x: string) => x;";
+
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, before).unwrap();
+    assert_eq!(contracts_before.len(), 1);
+    assert_eq!(contracts_before[0].symbol_name, "default");
+
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, after).unwrap();
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(diff.is_mutated);
+    assert!(diff.is_breaking);
+}
+
+#[test]
 fn test_inferred_return_type_change_is_breaking() {
     let ts_before = "export function f() { return 1; }";
     let ts_after = "export function f() { return \"x\"; }";
