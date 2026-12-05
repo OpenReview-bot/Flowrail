@@ -333,6 +333,147 @@ fn test_artifact_rejects_excessive_bounded_steps_adhd_rule_9() {
     );
 }
 
+fn enrichment_with_grounding(
+    grounded_symbols: Vec<String>,
+    grounded_files: Vec<String>,
+) -> AiEnrichment {
+    AiEnrichment {
+        status: EnrichmentStatus::Enriched,
+        human_readable_summary: "Some summary".to_string(),
+        adhd_view: AdhdView {
+            headline_action: "Edit some code.".to_string(),
+            state_anchor: "Gate 0 of 2".to_string(),
+            estimated_duration: "5 mins".to_string(),
+            bounded_steps: vec!["1. Do something".to_string()],
+            visible_wins: vec![],
+            terminal_action: "Run test".to_string(),
+            error_diagnostic: None,
+        },
+        anti_slop_contract: AntiSlopContract {
+            grounded_symbols,
+            grounded_files,
+            tangent_free: true,
+            zero_conversational_fluff: true,
+            direct_payload: true,
+            validation_passed: false,
+        },
+        enrichment_timestamp: None,
+    }
+}
+
+#[test]
+fn test_artifact_rejects_empty_grounded_symbol() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+
+    let enrichment = enrichment_with_grounding(vec![String::new()], vec!["src/tax.ts".to_string()]);
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_SYMBOL_REJECTED"),
+        "Empty grounded symbol must be rejected, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_rejects_empty_grounded_file() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+
+    let enrichment = enrichment_with_grounding(
+        vec!["src/tax.ts#TaxCalculator".to_string()],
+        vec![String::new()],
+    );
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_FILE_REJECTED"),
+        "Empty grounded file must be rejected, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_rejects_partial_grounded_symbol() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+
+    // "tax.ts#Tax" is a substring of the canonical "src/tax.ts#TaxCalculator" but not an identity.
+    let enrichment = enrichment_with_grounding(
+        vec!["tax.ts#Tax".to_string()],
+        vec!["src/tax.ts".to_string()],
+    );
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_SYMBOL_REJECTED"),
+        "Partial grounded symbol must be rejected, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_rejects_suffix_colliding_grounded_file() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+
+    // Invented path that merely ends with the canonical "src/tax.ts".
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+    let enrichment = enrichment_with_grounding(
+        vec!["src/tax.ts#TaxCalculator".to_string()],
+        vec!["evil/src/tax.ts".to_string()],
+    );
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_FILE_REJECTED"),
+        "Suffix-colliding grounded file must be rejected, got: {}",
+        err
+    );
+
+    // Bare basename is only a suffix of the canonical path, not an identity.
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+    let enrichment = enrichment_with_grounding(
+        vec!["src/tax.ts#TaxCalculator".to_string()],
+        vec!["tax.ts".to_string()],
+    );
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_FILE_REJECTED"),
+        "Suffix-only grounded file must be rejected, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_accepts_separator_normalized_grounded_file() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+
+    // Windows separators and a leading ./ still denote the canonical workspace-relative identity.
+    let enrichment = enrichment_with_grounding(
+        vec!["src/tax.ts#TaxCalculator".to_string()],
+        vec!["src\\tax.ts".to_string(), "./src/external.ts".to_string()],
+    );
+    let result = artifact.apply_and_validate_enrichment(enrichment);
+    assert!(
+        result.is_ok(),
+        "Separator-normalized canonical file references must pass, got: {:?}",
+        result.err()
+    );
+}
+
 #[test]
 fn test_artifact_disk_persistence() {
     let plan = make_dummy_plan();
@@ -358,6 +499,83 @@ fn test_artifact_disk_persistence() {
         parsed["deterministic"]["entry_symbol"],
         "src/checkout.ts#CheckoutController"
     );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_distinct_plans_persist_separately() {
+    // Same corridor, entry and intent; different gate content, as a different
+    // max_depth produces. Both artifacts are created back-to-back (same second).
+    let plan_shallow = make_dummy_plan();
+    let mut plan_deep = make_dummy_plan();
+    let mut extra_gate = plan_deep.gates[1].clone();
+    extra_gate.gate_index = 2;
+    extra_gate.node.symbol_id = "src/shipping.ts#ShippingCalculator".to_string();
+    extra_gate.node.display_name = "ShippingCalculator".to_string();
+    extra_gate.node.file_path = "src/shipping.ts".to_string();
+    extra_gate.node.signature_hash = "hash_shipping".to_string();
+    plan_deep.gates.push(extra_gate);
+
+    let workspace = PathBuf::from("/fake/workspace");
+    let art_shallow = FlowrailArtifact::from_plan(&plan_shallow, &workspace, None);
+    let art_deep = FlowrailArtifact::from_plan(&plan_deep, &workspace, None);
+    assert_ne!(
+        art_shallow.artifact_id, art_deep.artifact_id,
+        "distinct plan content must not share an artifact ID"
+    );
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_art_collision_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let path_shallow = art_shallow.save_to_dir(&temp_dir).expect("Save shallow");
+    let path_deep = art_deep.save_to_dir(&temp_dir).expect("Save deep");
+    assert_ne!(path_shallow, path_deep);
+    assert!(path_shallow.exists());
+    assert!(path_deep.exists());
+
+    // Readback: the first snapshot must survive the second save intact.
+    let parsed_shallow: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path_shallow).expect("Read shallow"))
+            .expect("Parse shallow");
+    assert_eq!(parsed_shallow["deterministic"]["total_gates"], 2);
+    let parsed_deep: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path_deep).expect("Read deep"))
+            .expect("Parse deep");
+    assert_eq!(parsed_deep["deterministic"]["total_gates"], 3);
+
+    // latest.json remains a stable pointer to the most recent save.
+    let parsed_latest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(temp_dir.join("latest.json")).expect("Read latest"),
+    )
+    .expect("Parse latest");
+    assert_eq!(parsed_latest["artifact_id"], art_deep.artifact_id);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_identical_plan_content_shares_artifact_id() {
+    // Defined behavior: identical plan content is content-addressed to the same
+    // ID, so re-saving refreshes the same file instead of duplicating evidence.
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let first = FlowrailArtifact::from_plan(&plan, &workspace, None);
+    let second = FlowrailArtifact::from_plan(&plan, &workspace, None);
+    assert_eq!(first.artifact_id, second.artifact_id);
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_art_identical_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let path_first = first.save_to_dir(&temp_dir).expect("Save first");
+    let path_second = second.save_to_dir(&temp_dir).expect("Save second");
+    assert_eq!(path_first, path_second);
+    let plan_files = fs::read_dir(&temp_dir)
+        .expect("List artifact dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("art-plan-"))
+        .count();
+    assert_eq!(plan_files, 1);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

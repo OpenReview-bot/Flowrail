@@ -42,6 +42,7 @@ fn test_oracle_metamorphic_whitespace_and_permutation_invariance() {
                 "interface OrderPayload { id: string; amount: number; currency: string; }"
                     .to_string(),
             signature_hash: "".to_string(),
+            inferred_return_evidence: None,
         },
         ExportedSymbolContract {
             symbol_name: "calculateTax".to_string(),
@@ -49,6 +50,7 @@ fn test_oracle_metamorphic_whitespace_and_permutation_invariance() {
             normalized_signature: "function calculateTax(amount: number, rate: number): number"
                 .to_string(),
             signature_hash: "".to_string(),
+            inferred_return_evidence: None,
         },
     ];
 
@@ -69,6 +71,7 @@ fn test_oracle_metamorphic_whitespace_and_permutation_invariance() {
                     "function{ws1}calculateTax({ws2}amount:{ws3}number,{ws4}rate:{ws1}number){ws2}:{ws3}number"
                 ),
                 signature_hash: "".to_string(),
+                inferred_return_evidence: None,
             },
             ExportedSymbolContract {
                 symbol_name: "OrderPayload".to_string(),
@@ -77,6 +80,7 @@ fn test_oracle_metamorphic_whitespace_and_permutation_invariance() {
                     "interface{ws1}OrderPayload{ws2}{{{ws3}id:{ws4}string;{ws1}amount:{ws2}number;{ws3}currency:{ws4}string;{ws1}}}"
                 ),
                 signature_hash: "".to_string(),
+                inferred_return_evidence: None,
             },
         ];
 
@@ -98,6 +102,7 @@ fn test_oracle_backward_compatibility_monotonicity_property() {
         kind: ContractKind::Interface,
         normalized_signature: "interface Invoice { id: string; total: number; }".to_string(),
         signature_hash: "".to_string(),
+        inferred_return_evidence: None,
     }];
 
     // Test 50 successive additions of optional properties
@@ -113,6 +118,7 @@ fn test_oracle_backward_compatibility_monotonicity_property() {
             kind: ContractKind::Interface,
             normalized_signature: extended_sig,
             signature_hash: "".to_string(),
+            inferred_return_evidence: None,
         }];
 
         let diff = ContractHasher::diff_surfaces(&base_contract, &after_contract);
@@ -138,6 +144,7 @@ fn test_oracle_breaking_change_detection_property() {
         kind: ContractKind::Interface,
         normalized_signature: "interface UserProfile { id: string; email: string; }".to_string(),
         signature_hash: "".to_string(),
+        inferred_return_evidence: None,
     }];
 
     // Test 50 required property additions without '?'
@@ -153,6 +160,7 @@ fn test_oracle_breaking_change_detection_property() {
             kind: ContractKind::Interface,
             normalized_signature: breaking_sig,
             signature_hash: "".to_string(),
+            inferred_return_evidence: None,
         }];
 
         let diff = ContractHasher::diff_surfaces(&base_contract, &after_contract);

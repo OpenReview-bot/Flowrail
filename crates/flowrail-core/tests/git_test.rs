@@ -155,6 +155,93 @@ fn test_get_head_commit_with_submodule_composite() {
     );
 }
 
+/// Builds a repo with the same relative file both at the repo root (`src/a.ts`,
+/// outside the workspace) and inside the nested workspace (`packages/app/src/a.ts`).
+fn nested_repo_fixture(prefix: &str) -> (TempDirGuard, PathBuf) {
+    let guard = TempDirGuard::new(prefix);
+    let root = guard.path().to_path_buf();
+
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .expect("git failed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Tester"]);
+    run(&["config", "user.email", "test@flowrail.dev"]);
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+    std::fs::write(root.join("src/a.ts"), "outside v1").unwrap();
+    std::fs::write(root.join("packages/app/src/a.ts"), "inside v1").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "init nested repo"]);
+
+    let workspace = root.join("packages/app");
+    (guard, workspace)
+}
+
+#[test]
+fn test_git_resolver_outside_change_does_not_mark_nested_file() {
+    let (guard, workspace) = nested_repo_fixture("flowrail_nested_outside_only");
+    let root = guard.path();
+
+    // Modify only the repo-root file, which lives outside the workspace.
+    std::fs::write(root.join("src/a.ts"), "outside v2").unwrap();
+
+    let resolver = GitStatusResolver::new(workspace);
+    assert_eq!(
+        resolver.get_file_status("src/a.ts"),
+        GitFileStatus::Clean,
+        "outside-only change must not mark the nested file modified"
+    );
+    assert!(
+        resolver.get_all_statuses().is_empty(),
+        "no out-of-scope entries may populate the workspace status cache"
+    );
+}
+
+#[test]
+fn test_git_resolver_nested_and_outside_changes_do_not_collide() {
+    let (guard, workspace) = nested_repo_fixture("flowrail_nested_collision");
+    let root = guard.path();
+
+    // Outside file: staged change. Inside file: unstaged modification.
+    std::fs::write(root.join("src/a.ts"), "outside v2").unwrap();
+    let status = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["add", "src/a.ts"])
+        .status()
+        .expect("git failed");
+    assert!(status.success());
+    std::fs::write(root.join("packages/app/src/a.ts"), "inside v2").unwrap();
+
+    let resolver = GitStatusResolver::new(workspace);
+    assert_eq!(
+        resolver.get_file_status("src/a.ts"),
+        GitFileStatus::Modified,
+        "nested file must report its own status, not the outside file's"
+    );
+}
+
+#[test]
+fn test_git_resolver_nested_change_still_detected() {
+    let (guard, workspace) = nested_repo_fixture("flowrail_nested_inside_only");
+    let root = guard.path();
+
+    std::fs::write(root.join("packages/app/src/a.ts"), "inside v2").unwrap();
+
+    let resolver = GitStatusResolver::new(workspace);
+    assert_eq!(
+        resolver.get_file_status("src/a.ts"),
+        GitFileStatus::Modified
+    );
+}
+
 #[test]
 fn test_git_co_change_coupling_discovery() {
     let guard = TempDirGuard::new("flowrail_co_change_test");
@@ -196,4 +283,65 @@ fn test_git_co_change_coupling_discovery() {
     assert_eq!(coupled[0].file_path, "fileB.ts");
     assert_eq!(coupled[0].co_change_count, 2);
     assert_eq!(coupled[0].confidence_percentage, 100);
+}
+
+#[test]
+fn test_git_co_change_coupling_nested_workspace() {
+    let guard = TempDirGuard::new("flowrail_co_change_nested_test");
+    let root = guard.path();
+    let app_src = root.join("packages/app/src");
+    std::fs::create_dir_all(&app_src).unwrap();
+
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .expect("git failed");
+        assert!(status.success());
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Tester"]);
+    run(&["config", "user.email", "test@flowrail.dev"]);
+
+    // Commit 1: a.ts and b.ts together inside the nested workspace
+    std::fs::write(app_src.join("a.ts"), "a1").unwrap();
+    std::fs::write(app_src.join("b.ts"), "b1").unwrap();
+    run(&["add", "packages/app/src/a.ts", "packages/app/src/b.ts"]);
+    run(&["commit", "-m", "commit 1: A and B"]);
+
+    // Commit 2: a.ts and b.ts together again
+    std::fs::write(app_src.join("a.ts"), "a2").unwrap();
+    std::fs::write(app_src.join("b.ts"), "b2").unwrap();
+    run(&["add", "packages/app/src/a.ts", "packages/app/src/b.ts"]);
+    run(&["commit", "-m", "commit 2: A and B"]);
+
+    // Commit 3: c.ts alone
+    std::fs::write(app_src.join("c.ts"), "c1").unwrap();
+    run(&["add", "packages/app/src/c.ts"]);
+    run(&["commit", "-m", "commit 3: C alone"]);
+
+    // Nested workspace query: targets and results are workspace-relative
+    let workspace = root.join("packages/app");
+    let coupled =
+        GitStatusResolver::find_co_changed_files(&workspace, &["src/a.ts".to_string()], 50, 2);
+
+    assert_eq!(coupled.len(), 1);
+    assert_eq!(coupled[0].file_path, "src/b.ts");
+    assert_eq!(coupled[0].co_change_count, 2);
+    assert_eq!(coupled[0].confidence_percentage, 100);
+
+    // Repo-root query over the same history stays correct
+    let coupled_root = GitStatusResolver::find_co_changed_files(
+        root,
+        &["packages/app/src/a.ts".to_string()],
+        50,
+        2,
+    );
+
+    assert_eq!(coupled_root.len(), 1);
+    assert_eq!(coupled_root[0].file_path, "packages/app/src/b.ts");
+    assert_eq!(coupled_root[0].co_change_count, 2);
+    assert_eq!(coupled_root[0].confidence_percentage, 100);
 }
