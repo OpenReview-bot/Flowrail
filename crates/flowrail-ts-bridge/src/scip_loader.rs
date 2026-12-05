@@ -10,6 +10,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+/// A per-file indexing failure or partial parse found while building a graph:
+/// the graph is still built, but the named file is not fully represented in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDiagnostic {
+    pub file_path: String,
+    pub message: String,
+}
+
 pub struct ScipGraphBuilder;
 
 impl ScipGraphBuilder {
@@ -193,6 +201,16 @@ impl ScipGraphBuilder {
     /// Fast local directory scanner: walks all .ts/.tsx files and parses declarations
     /// using oxc_parser to build a valid CodebaseGraph when index.scip is not yet generated.
     pub fn build_from_directory(workspace_root: &Path) -> Result<CodebaseGraph> {
+        Ok(Self::build_from_directory_with_diagnostics(workspace_root)?.0)
+    }
+
+    /// Like `build_from_directory`, but also returns per-file diagnostics: sources that
+    /// failed to read or only partially parsed are reported instead of silently
+    /// producing a graph that merely looks complete.
+    pub fn build_from_directory_with_diagnostics(
+        workspace_root: &Path,
+    ) -> Result<(CodebaseGraph, Vec<IndexDiagnostic>)> {
+        let mut diagnostics: Vec<IndexDiagnostic> = Vec::new();
         let mut graph = CodebaseGraph::new();
         let mut all_ts_files = Vec::new();
         Self::collect_ts_files(workspace_root, &mut all_ts_files)?;
@@ -208,8 +226,34 @@ impl ScipGraphBuilder {
                 .to_string_lossy()
                 .to_string();
 
-            let source_text = fs::read_to_string(file).unwrap_or_default();
-            let symbols = TsAstSlicer::analyze_file(file, &source_text).unwrap_or_default();
+            // A failed read must not masquerade as an empty file: report it and skip the file.
+            let source_text = match fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(e) => {
+                    diagnostics.push(IndexDiagnostic {
+                        file_path: rel_path.clone(),
+                        message: format!("failed to read source file: {e}"),
+                    });
+                    continue;
+                }
+            };
+            let analysis = match TsAstSlicer::analyze_file_detailed(file, &source_text) {
+                Ok(analysis) => analysis,
+                Err(e) => {
+                    diagnostics.push(IndexDiagnostic {
+                        file_path: rel_path.clone(),
+                        message: format!("failed to analyze source file: {e}"),
+                    });
+                    continue;
+                }
+            };
+            for parse_error in &analysis.parse_errors {
+                diagnostics.push(IndexDiagnostic {
+                    file_path: rel_path.clone(),
+                    message: format!("partial parse: {parse_error}"),
+                });
+            }
+            let symbols = analysis.symbols;
             let imports = TsAstSlicer::extract_imports(file, &source_text).unwrap_or_default();
 
             let mut node_list = Vec::new();
@@ -441,7 +485,7 @@ impl ScipGraphBuilder {
             }
         }
 
-        Ok(graph)
+        Ok((graph, diagnostics))
     }
 
     /// Incrementally updates a single file in the CodebaseGraph after a file modification.
