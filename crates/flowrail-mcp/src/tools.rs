@@ -1139,10 +1139,11 @@ mod tests {
     // Lines of `content` as (text, ends_with_newline); only the final line can lack a newline.
     fn split_lines(content: &str) -> Vec<(&str, bool)> {
         let mut lines: Vec<(&str, bool)> = content.lines().map(|l| (l, true)).collect();
-        if !content.is_empty() && !content.ends_with('\n') {
-            if let Some(last) = lines.last_mut() {
-                last.1 = false;
-            }
+        if !content.is_empty()
+            && !content.ends_with('\n')
+            && let Some(last) = lines.last_mut()
+        {
+            last.1 = false;
         }
         lines
     }
