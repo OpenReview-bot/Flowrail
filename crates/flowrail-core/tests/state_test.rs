@@ -5,7 +5,7 @@ use flowrail_core::slicer::{
 };
 use flowrail_core::state::{CorridorSession, SessionPhase};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 struct TempDirGuard(PathBuf);
 
@@ -163,7 +163,7 @@ fn test_state_machine_contagion_barrier_and_rollback() {
     assert_eq!(session.phase, SessionPhase::ActiveGate(0));
 }
 
-fn single_gate_session(intent: SliceIntent, temp_dir: &PathBuf, file_rel: &str) -> CorridorSession {
+fn single_gate_session(intent: SliceIntent, temp_dir: &Path, file_rel: &str) -> CorridorSession {
     let node = SemanticNode {
         symbol_id: format!("{}#entry", file_rel),
         display_name: "entry".to_string(),
@@ -194,7 +194,7 @@ fn single_gate_session(intent: SliceIntent, temp_dir: &PathBuf, file_rel: &str) 
         gates: vec![gate],
         pruned_nodes: Vec::new(),
     };
-    CorridorSession::new(plan, temp_dir.clone())
+    CorridorSession::new(plan, temp_dir.to_path_buf())
 }
 
 #[test]
