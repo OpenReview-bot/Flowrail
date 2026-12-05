@@ -192,7 +192,7 @@ fn test_build_from_directory_distinguishes_static_and_instance_methods() {
         .expect("Should build graph from directory");
 
     let instance = graph.get_node_by_symbol("src/c.ts#C.run");
-    let static_method = graph.get_node_by_symbol("src/c.ts#C.static.run");
+    let static_method = graph.get_node_by_symbol("src/c.ts#C#static.run");
     assert!(
         instance.is_some(),
         "instance method C.run must exist as its own node"
@@ -225,7 +225,7 @@ fn test_fallback_edges_resolve_static_and_instance_calls_to_correct_member() {
         .expect("Should build graph from directory");
 
     let static_idx = graph
-        .get_node_index("src/c.ts#C.static.run")
+        .get_node_index("src/c.ts#C#static.run")
         .expect("static method node must exist");
     let instance_idx = graph
         .get_node_index("src/c.ts#C.run")
@@ -468,6 +468,47 @@ fn test_same_name_interface_and_value_preserves_contract_role() {
         graph.graph[idx].role,
         flowrail_core::graph::NodeRole::ContractDefinition,
         "Incremental update must also preserve ContractDefinition for same-named type/value"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_static_marker_does_not_collide_and_excludes_other_class_static_calls() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_static_collision_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    fs::write(
+        temp_dir.join("src/c.ts"),
+        r#"export class C {
+    static run(): number { return 1; }
+    "static.run"(): string { return "literal"; }
+    run(): boolean { return true; }
+}
+export class D {
+    static run(): number { return 2; }
+}
+export function caller(): number {
+    return D.run();
+}
+"#,
+    )
+    .unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    assert!(graph.get_node_by_symbol("src/c.ts#C#static.run").is_some());
+    assert!(graph.get_node_by_symbol("src/c.ts#C.static.run").is_some());
+    assert!(graph.get_node_by_symbol("src/c.ts#C.run").is_some());
+
+    let caller_idx = graph.get_node_index("src/c.ts#caller").unwrap();
+    let instance_idx = graph.get_node_index("src/c.ts#C.run").unwrap();
+    assert!(
+        graph.graph.find_edge(caller_idx, instance_idx).is_none(),
+        "D.run() must not create a dependency edge to C's instance method C.run"
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
