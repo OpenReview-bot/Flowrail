@@ -1,8 +1,10 @@
 use anyhow::{Result, anyhow};
 use flowrail_core::contract::{ContractHasher, ContractKind, ExportedSymbolContract};
 use oxc_allocator::Allocator;
+use oxc_ast::AstKind;
 use oxc_ast::ast::{Declaration, ImportDeclarationSpecifier, ImportOrExportKind, Statement};
 use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use std::path::Path;
 
@@ -30,6 +32,21 @@ pub struct ImportSpecifierDetail {
     pub imported_name: String,
     pub local_name: String,
     pub is_type_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceUse {
+    Call,
+    Type,
+    Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedReference {
+    pub target_name: String,
+    pub byte_offset: usize,
+    pub line: usize,
+    pub reference_use: ReferenceUse,
 }
 
 pub struct TsAstSlicer;
@@ -102,6 +119,63 @@ impl TsAstSlicer {
         }
 
         Ok(contracts)
+    }
+
+    /// Resolves references to top-level declarations of the same file via oxc semantic
+    /// analysis, so intra-file dependencies need no name-substring heuristics: shadowed
+    /// identifiers resolve to their local binding and string mentions are not references.
+    pub fn extract_same_file_references(
+        file_path: &Path,
+        source_text: &str,
+    ) -> Result<Vec<ExtractedReference>> {
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(file_path)
+            .unwrap_or_default()
+            .with_typescript(true);
+        let ret = Parser::new(&allocator, source_text, source_type).parse();
+        let semantic = SemanticBuilder::new().build(&ret.program).semantic;
+
+        let line_starts = Self::compute_line_starts(source_text);
+        let symbols = semantic.symbols();
+        let scopes = semantic.scopes();
+        let nodes = semantic.nodes();
+
+        let mut references = Vec::new();
+        for symbol_id in scopes.iter_bindings_in(scopes.root_scope_id()) {
+            // Import bindings resolve to other files; only same-file declarations count here.
+            let declaration_kind = nodes.kind(symbols.get_declaration(symbol_id));
+            if matches!(
+                declaration_kind,
+                AstKind::ImportSpecifier(_)
+                    | AstKind::ImportDefaultSpecifier(_)
+                    | AstKind::ImportNamespaceSpecifier(_)
+            ) {
+                continue;
+            }
+
+            let target_name = symbols.get_name(symbol_id).to_string();
+            for reference in symbols.get_resolved_references(symbol_id) {
+                let byte_offset = nodes.get_node(reference.node_id()).span().start as usize;
+                let reference_use = match nodes
+                    .parent_id(reference.node_id())
+                    .map(|parent_id| nodes.kind(parent_id))
+                {
+                    Some(AstKind::CallExpression(_)) | Some(AstKind::NewExpression(_)) => {
+                        ReferenceUse::Call
+                    }
+                    Some(AstKind::TSTypeReference(_)) => ReferenceUse::Type,
+                    _ => ReferenceUse::Value,
+                };
+                references.push(ExtractedReference {
+                    target_name: target_name.clone(),
+                    byte_offset,
+                    line: Self::byte_to_line(&line_starts, byte_offset),
+                    reference_use,
+                });
+            }
+        }
+
+        Ok(references)
     }
 
     pub fn compute_file_contract_hash(file_path: &Path, source_text: &str) -> Result<String> {
