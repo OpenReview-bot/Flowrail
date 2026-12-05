@@ -552,6 +552,17 @@ impl CorridorMcpEngine {
     }
 
     fn tool_open(&mut self, args: &Value) -> Result<String> {
+        if let Some(existing) = &self.session
+            && existing.has_outstanding_checkpoints()
+        {
+            return Err(anyhow!(
+                "ACTIVE_SESSION_CONFLICT: Corridor {} still has {} uncommitted checkpoint(s). \
+                Roll back or complete the active session before opening a new corridor.",
+                existing.plan.corridor_id,
+                existing.checkpoints.len()
+            ));
+        }
+
         let entry_symbol = args
             .get("entry_symbol")
             .and_then(|v| v.as_str())
