@@ -93,6 +93,10 @@ impl CorridorGrep {
                     if definitions_only && !is_def {
                         continue;
                     }
+                    // The limit is global across files, so stop accepting once this hit would exceed the remaining budget.
+                    if total_matches + matching_indices.len() >= max_matches {
+                        break;
+                    }
                     matching_indices.push((idx, is_def));
                 }
             }
