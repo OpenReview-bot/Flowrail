@@ -149,13 +149,14 @@ impl GitStatusResolver {
                     GitFileStatus::Clean
                 };
 
+                // Cache keys are workspace-relative; entries outside the workspace
+                // must be skipped or their repo-relative path can collide with a local one.
                 let full_path = workdir.join(path_str);
-                let rel_to_workspace = match full_path.strip_prefix(workspace_root) {
-                    Ok(rel) => rel.to_string_lossy().to_string(),
-                    Err(_) => path_str.to_string(),
+                let Ok(rel) = full_path.strip_prefix(workspace_root) else {
+                    continue;
                 };
 
-                map.insert(rel_to_workspace, status);
+                map.insert(rel.to_string_lossy().to_string(), status);
             }
         }
 
