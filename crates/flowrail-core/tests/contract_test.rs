@@ -258,3 +258,55 @@ fn test_diff_surfaces_punctuation_spacing_invariance() {
     assert!(!diff.is_breaking);
     assert_eq!(diff.delta_kind, ContractDeltaKind::Cosmetic);
 }
+
+#[test]
+fn test_contract_hasher_apostrophe_in_comment_does_not_start_literal() {
+    let sig_a = "interface Foo { /* don't break */ a: string; }";
+    let sig_b = "interface Foo { /* don't break */   a :  string ; }";
+    assert_eq!(
+        ContractHasher::normalize_signature_tokens(sig_a),
+        ContractHasher::normalize_signature_tokens(sig_b),
+        "Whitespace after an apostrophe inside a block comment must normalize away"
+    );
+
+    let line_a = "interface Foo {\n  // won't fail\n  a: string;\n}";
+    let line_b = "interface Foo {\n  // won't fail\n    a :   string ;\n}";
+    assert_eq!(
+        ContractHasher::normalize_signature_tokens(line_a),
+        ContractHasher::normalize_signature_tokens(line_b),
+        "Whitespace after an apostrophe inside a line comment must normalize away"
+    );
+}
+
+#[test]
+fn test_diff_surfaces_multiline_template_literal_property_is_breaking() {
+    let before = vec![ExportedSymbolContract {
+        symbol_name: "Status".to_string(),
+        kind: ContractKind::Interface,
+        normalized_signature: "interface Status { value: `a\nb`; }".to_string(),
+        signature_hash: String::new(),
+    }];
+    let same = vec![ExportedSymbolContract {
+        symbol_name: "Status".to_string(),
+        kind: ContractKind::Interface,
+        normalized_signature: "interface Status { value: `a\nb`; }".to_string(),
+        signature_hash: String::new(),
+    }];
+    let changed = vec![ExportedSymbolContract {
+        symbol_name: "Status".to_string(),
+        kind: ContractKind::Interface,
+        normalized_signature: "interface Status { value: `a\nc`; }".to_string(),
+        signature_hash: String::new(),
+    }];
+
+    let unchanged_diff = ContractHasher::diff_surfaces(&before, &same);
+    assert!(!unchanged_diff.is_mutated);
+    assert!(!unchanged_diff.is_breaking);
+
+    let breaking_diff = ContractHasher::diff_surfaces(&before, &changed);
+    assert!(breaking_diff.is_mutated);
+    assert!(
+        breaking_diff.is_breaking,
+        "Changed continuation inside a multiline template literal property type must be breaking"
+    );
+}

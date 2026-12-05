@@ -52,7 +52,15 @@ impl ContractHasher {
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
-            if matches!(c, '"' | '\'' | '`') {
+            if c == '/' && chars.get(i + 1) == Some(&'/') {
+                let end = Self::line_comment_end(&chars, i);
+                Self::push_normalized_comment(&chars[i..end], &mut out);
+                i = end;
+            } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+                let end = Self::block_comment_end(&chars, i);
+                Self::push_normalized_comment(&chars[i..end], &mut out);
+                i = end;
+            } else if matches!(c, '"' | '\'' | '`') {
                 let end = Self::literal_end(&chars, i);
                 out.extend(&chars[i..end]);
                 i = end;
@@ -75,6 +83,35 @@ impl ContractHasher {
     fn push_single_space(out: &mut String) {
         if !out.is_empty() && !out.ends_with(' ') {
             out.push(' ');
+        }
+    }
+
+    fn line_comment_end(chars: &[char], start: usize) -> usize {
+        let mut i = start + 2;
+        while i < chars.len() && chars[i] != '\n' {
+            i += 1;
+        }
+        i
+    }
+
+    fn block_comment_end(chars: &[char], start: usize) -> usize {
+        let mut i = start + 2;
+        while i + 1 < chars.len() {
+            if chars[i] == '*' && chars[i + 1] == '/' {
+                return i + 2;
+            }
+            i += 1;
+        }
+        chars.len()
+    }
+
+    fn push_normalized_comment(slice: &[char], out: &mut String) {
+        for &ch in slice {
+            if ch.is_whitespace() {
+                Self::push_single_space(out);
+            } else {
+                out.push(ch);
+            }
         }
     }
 
@@ -328,7 +365,7 @@ impl ContractHasher {
             sig
         };
 
-        for raw_line in body.split([';', '\n']) {
+        for raw_line in Self::split_interface_properties(body) {
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
@@ -348,6 +385,55 @@ impl ContractHasher {
             }
         }
         props
+    }
+
+    /// Splits an interface body on `;` and `\n` only outside string/template literals and comments.
+    fn split_interface_properties(body: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let bytes = body.as_bytes();
+        let mut seg_start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b'"' | b'\'' | b'`' => {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b';' | b'\n' => {
+                    parts.push(&body[seg_start..i]);
+                    i += 1;
+                    seg_start = i;
+                }
+                _ => i += 1,
+            }
+        }
+        if seg_start <= body.len() {
+            parts.push(&body[seg_start..]);
+        }
+        parts
     }
 
     fn parse_function_signature(sig: &str) -> (Vec<(String, bool, String)>, String) {
