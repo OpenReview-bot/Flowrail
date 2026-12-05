@@ -21,7 +21,7 @@ pub struct TsConfigResolver {
 
 impl TsConfigResolver {
     /// Loads tsconfig.json and discovers all monorepo workspace packages from workspace_root,
-    /// safely stripping comments (jsonc support) and indexing package.json manifests.
+    /// safely stripping comments and trailing commas (jsonc support) and indexing package.json manifests.
     pub fn load_from_workspace(workspace_root: &Path) -> Option<Self> {
         let mut resolver = Self::default();
         let mut has_config = false;
@@ -30,7 +30,7 @@ impl TsConfigResolver {
         if tsconfig_path.exists()
             && let Ok(content) = fs::read_to_string(&tsconfig_path)
         {
-            let clean_json = Self::strip_jsonc_comments(&content);
+            let clean_json = Self::strip_trailing_commas(&Self::strip_jsonc_comments(&content));
             if let Ok(parsed) = serde_json::from_str::<Value>(&clean_json) {
                 has_config = true;
                 if let Some(compiler_options) = parsed.get("compilerOptions") {
@@ -265,6 +265,49 @@ impl TsConfigResolver {
         result
     }
 
+    /// Removes commas directly preceding a closing `}` or `]` (JSONC trailing commas),
+    /// while respecting string literals. Run after `strip_jsonc_comments`.
+    pub fn strip_trailing_commas(input: &str) -> String {
+        let chars: Vec<char> = input.chars().collect();
+        let mut result = String::with_capacity(input.len());
+        let mut in_string = false;
+        let mut escape = false;
+        let mut i = 0;
+
+        while i < chars.len() {
+            let c = chars[i];
+            if in_string {
+                result.push(c);
+                if escape {
+                    escape = false;
+                } else if c == '\\' {
+                    escape = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                i += 1;
+            } else if c == '"' {
+                in_string = true;
+                result.push(c);
+                i += 1;
+            } else if c == ',' {
+                // A comma is trailing when only whitespace separates it from a closing bracket.
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j >= chars.len() || (chars[j] != '}' && chars[j] != ']') {
+                    result.push(c);
+                }
+                i += 1;
+            } else {
+                result.push(c);
+                i += 1;
+            }
+        }
+        result
+    }
+
     /// Normalizes a path by resolving '.' and '..' components without filesystem access.
     pub fn normalize_path(p: &Path) -> PathBuf {
         let mut components = Vec::new();
@@ -440,7 +483,17 @@ impl TsConfigResolver {
             workspace_root.to_path_buf()
         };
 
-        for (pattern, targets) in &self.paths {
+        // TypeScript precedence: exact patterns first, then wildcards by longest prefix.
+        let mut patterns: Vec<(&String, &Vec<String>)> = self.paths.iter().collect();
+        patterns.sort_by(|(a, _), (b, _)| {
+            let rank = |p: &str| match p.split_once('*') {
+                None => (0, std::cmp::Reverse(0)),
+                Some((prefix, _)) => (1, std::cmp::Reverse(prefix.len())),
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
+
+        for (pattern, targets) in patterns {
             if let Some((prefix, suffix)) = pattern.split_once('*') {
                 if clean.starts_with(prefix) && clean.ends_with(suffix) {
                     let wildcard = &clean[prefix.len()..clean.len() - suffix.len()];

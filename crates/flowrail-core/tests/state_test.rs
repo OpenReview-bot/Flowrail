@@ -282,3 +282,109 @@ fn test_state_machine_contagion_barrier_and_rollback() {
     assert_eq!(session.plan.gates[0].status, GateStatus::Unlocked);
     assert_eq!(session.phase, SessionPhase::ActiveGate(0));
 }
+
+fn new_file_session(temp_dir: PathBuf) -> CorridorSession {
+    let node = SemanticNode {
+        symbol_id: "src/created.ts#Created".to_string(),
+        display_name: "Created".to_string(),
+        file_path: "src/created.ts".to_string(),
+        byte_range: (0, 10),
+        line_range: (1, 1),
+        role: NodeRole::BusinessLogic,
+        signature_hash: "hash_new".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    };
+    let gate = CorridorGate {
+        gate_index: 0,
+        status: GateStatus::Unlocked,
+        node,
+        upstream_contracts: Vec::new(),
+        downstream_in_corridor: Vec::new(),
+        blast_radius: BlastRadiusReport::safe_internal(),
+    };
+    let plan = CorridorPlan {
+        corridor_id: "cor_test_new_file".to_string(),
+        intent: SliceIntent::MutateContract,
+        entry_gate_symbol: "entry".to_string(),
+        target_mutation_symbol: Some("src/created.ts#Created".to_string()),
+        gates: vec![gate],
+        pruned_nodes: Vec::new(),
+    };
+    CorridorSession::new(plan, temp_dir)
+}
+
+#[test]
+fn test_rollback_retains_checkpoint_when_new_file_removal_fails() {
+    let guard = TempDirGuard::new("flowrail_state_rollback_fail");
+    let temp_dir = guard.path().to_path_buf();
+    let mut session = new_file_session(temp_dir.clone());
+
+    // Edit creates a brand-new file; its checkpoint records it did not exist originally.
+    let created_file = temp_dir.join("src/created.ts");
+    session
+        .propose_gate_edit(
+            0,
+            "src/created.ts",
+            "export const created = 1;\n",
+            "hash_post",
+            false,
+        )
+        .expect("Propose edit should succeed");
+    assert!(created_file.is_file());
+    assert!(session.checkpoints.contains_key(&0));
+
+    // Replace the created file with a directory so removal during rollback must fail.
+    fs::remove_file(&created_file).unwrap();
+    fs::create_dir_all(&created_file).unwrap();
+
+    let result = session.rollback_to_gate(0);
+    assert!(
+        result.is_err(),
+        "Rollback must surface the failed removal instead of reporting restoration"
+    );
+    assert!(
+        session.checkpoints.contains_key(&0),
+        "Failed rollback must retain the checkpoint so it can be retried"
+    );
+    assert!(
+        created_file.is_dir(),
+        "Directory at the file path must be left untouched"
+    );
+
+    // Clear the obstruction; the retained checkpoint must make retry succeed.
+    fs::remove_dir_all(&created_file).unwrap();
+    fs::write(&created_file, "export const created = 1;\n").unwrap();
+    let restored = session
+        .rollback_to_gate(0)
+        .expect("Retry rollback should succeed");
+    assert_eq!(restored.len(), 1);
+    assert!(!created_file.exists(), "Retry must remove the created file");
+    assert!(!session.checkpoints.contains_key(&0));
+}
+
+#[test]
+fn test_rollback_new_file_already_absent_is_idempotent() {
+    let guard = TempDirGuard::new("flowrail_state_rollback_absent");
+    let temp_dir = guard.path().to_path_buf();
+    let mut session = new_file_session(temp_dir.clone());
+
+    let created_file = temp_dir.join("src/created.ts");
+    session
+        .propose_gate_edit(
+            0,
+            "src/created.ts",
+            "export const created = 1;\n",
+            "hash_post",
+            false,
+        )
+        .expect("Propose edit should succeed");
+
+    // The created file is already gone before rollback: removal is a no-op success.
+    fs::remove_file(&created_file).unwrap();
+    let restored = session
+        .rollback_to_gate(0)
+        .expect("Rollback of an already-absent file should succeed");
+    assert_eq!(restored.len(), 1);
+    assert!(!session.checkpoints.contains_key(&0));
+}

@@ -66,6 +66,12 @@ impl CorridorSession {
         }
     }
 
+    /// Checkpoints are the only rollback record for applied edits, so a session that
+    /// has not completed must not be replaced while any are still outstanding.
+    pub fn has_outstanding_checkpoints(&self) -> bool {
+        self.phase != SessionPhase::Completed && !self.checkpoints.is_empty()
+    }
+
     pub fn check_git_freshness(&self) -> GitFreshness {
         let current_commit = crate::git::GitStatusResolver::get_head_commit(&self.workspace_root);
         let is_stale = match (&self.built_at_commit, &current_commit) {
@@ -333,8 +339,19 @@ impl CorridorSession {
             let abs_path = self.workspace_root.join(&chk.file_path);
             if chk.file_existed_originally {
                 std::fs::write(&abs_path, &chk.original_content)?;
-            } else if abs_path.exists() {
-                let _ = std::fs::remove_file(&abs_path);
+            } else {
+                match std::fs::remove_file(&abs_path) {
+                    Ok(()) => {}
+                    // Already absent is the state rollback restores, not a failure.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => bail!(
+                        "ROLLBACK_REMOVAL_FAILED: Could not remove newly created file {} \
+                        while rolling back to gate {}: {}. Checkpoint retained for retry.",
+                        chk.file_path,
+                        target_gate,
+                        e
+                    ),
+                }
             }
             restored_files.push((abs_path, chk.file_path.clone()));
             self.checkpoints.remove(&k);
