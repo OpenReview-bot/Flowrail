@@ -13,15 +13,16 @@ import os
 import sys
 import json
 import shutil
+import tempfile
 from pathlib import Path
 
-def _backup_path(dest: Path) -> Path:
-    backup = dest.with_name(dest.name + ".flowrail-backup")
-    n = 1
-    while backup.is_symlink() or backup.exists():
-        backup = dest.with_name(f"{dest.name}.flowrail-backup-{n}")
-        n += 1
-    return backup
+def _reserve_backup_path(dest: Path) -> Path:
+    backup_root = dest.parent.parent / ".flowrail-backups" / dest.parent.name
+    backup_root.mkdir(parents=True, exist_ok=True)
+    backup_dir = Path(
+        tempfile.mkdtemp(prefix=f"{dest.name}.flowrail-backup-", dir=str(backup_root))
+    )
+    return backup_dir / dest.name
 
 def link_safe(src: Path, dest: Path, label: str, replace: bool = False):
     try:
@@ -34,12 +35,17 @@ def link_safe(src: Path, dest: Path, label: str, replace: bool = False):
             if not replace:
                 print(f"  [SKIP] {label}: {dest} already exists and is not a Flowrail link; leaving it untouched (rerun with --force to replace it, with backup)")
                 return
-            backup = _backup_path(dest)
-            shutil.move(str(dest), str(backup))
+            backup = _reserve_backup_path(dest)
+            try:
+                shutil.move(str(dest), str(backup))
+            except Exception:
+                backup.parent.rmdir()
+                raise
             try:
                 dest.symlink_to(src)
             except Exception:
                 shutil.move(str(backup), str(dest))
+                backup.parent.rmdir()
                 raise
             print(f"  [OK] Linked {label}: {dest} -> {src} (previous content backed up to {backup})")
             return

@@ -80,10 +80,28 @@ class LinkSafeTests(unittest.TestCase):
         imh.link_safe(self.src, self.dest, "skill", replace=True)
         self.assertTrue(self.dest.is_symlink())
         self.assertEqual(self.dest.resolve(), self.src.resolve())
-        backups = [p for p in self.dest_dir.iterdir() if "backup" in p.name]
+        # Backup must live outside the harness skills directory so skill loaders do not scan it.
+        in_skills_backups = [p for p in self.dest_dir.iterdir() if "backup" in p.name]
+        self.assertEqual(in_skills_backups, [])
+        backup_root = self.dest_dir.parent / ".flowrail-backups" / self.dest_dir.name
+        backups = list(backup_root.glob("my-skill.flowrail-backup-*/my-skill"))
         self.assertEqual(len(backups), 1)
         self.assertEqual((backups[0] / "sentinel.txt").read_text(), "USER DATA - DO NOT LOSE")
         self.assertFalse(sentinel.exists())
+
+    def test_repeated_replace_creates_distinct_non_colliding_backups(self):
+        self.make_user_dir()
+        imh.link_safe(self.src, self.dest, "skill", replace=True)
+        self.dest.unlink()
+        self.dest.mkdir(parents=True)
+        (self.dest / "sentinel.txt").write_text("SECOND VERSION")
+        imh.link_safe(self.src, self.dest, "skill", replace=True)
+        backup_root = self.dest_dir.parent / ".flowrail-backups" / self.dest_dir.name
+        backups = sorted(
+            (p / "sentinel.txt").read_text()
+            for p in backup_root.glob("my-skill.flowrail-backup-*/my-skill")
+        )
+        self.assertEqual(backups, ["SECOND VERSION", "USER DATA - DO NOT LOSE"])
 
     def test_failed_link_creation_restores_original_on_replace(self):
         sentinel = self.make_user_dir()
