@@ -949,6 +949,22 @@ impl CorridorMcpEngine {
             .as_mut()
             .ok_or_else(|| anyhow!("No active corridor session."))?;
 
+        // A stored clean verdict covers only the exact bytes it was computed
+        // for; refuse to advance if the gate file changed on disk since.
+        if let Ok(idx) = session.current_gate_index()
+            && let Some(chk) = session.checkpoints.get(&idx)
+            && let Some(proposed) = &chk.proposed_content
+        {
+            let disk =
+                fs::read_to_string(self.workspace_root.join(&chk.file_path)).unwrap_or_default();
+            if disk != *proposed {
+                return Err(anyhow!(
+                    "STALE_VERDICT: {} changed on disk after its verification verdict was recorded. Re-run corridor_propose_edit so the current bytes are verified before advancing.",
+                    chk.file_path
+                ));
+            }
+        }
+
         let new_phase = session.advance_gate()?;
         let state_file = self.workspace_root.join(".corridor/active_session.json");
         let _ = session.save_to_disk(&state_file);

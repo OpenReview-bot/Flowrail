@@ -66,7 +66,29 @@ impl TsGateVerifier {
             });
         }
 
-        // Tier 2: Incremental tsc check with process timeout
+        // Tier 2: Stage the candidate bytes over the target file so tsc
+        // compiles the exact proposed revision instead of the pre-edit
+        // working tree, then restore the original bytes so verification
+        // stays non-destructive.
+        let original_bytes = std::fs::read(&file_path).ok();
+        let staged = match file_path.parent() {
+            Some(parent) => std::fs::create_dir_all(parent),
+            None => Ok(()),
+        }
+        .and_then(|_| std::fs::write(&file_path, proposed_source));
+        if staged.is_err() {
+            diagnostics.push(format!(
+                "[Type Check Error] Could not stage candidate bytes for {}; full verification did not run.",
+                relative_file_path
+            ));
+            return Ok(GateVerification {
+                diagnostics,
+                syntax_clean,
+                typecheck_ran: false,
+            });
+        }
+
+        let mut typecheck_ran = false;
         let child = match Command::new(compiler)
             .arg("tsc")
             .arg("--noEmit")
@@ -77,7 +99,7 @@ impl TsGateVerifier {
             .stderr(std::process::Stdio::piped())
             .spawn()
         {
-            Ok(c) => c,
+            Ok(c) => Some(c),
             Err(e) => {
                 // Fail closed: a compiler that cannot start is not a clean typecheck.
                 diagnostics.push(format!(
@@ -85,33 +107,40 @@ impl TsGateVerifier {
                     compiler.display(),
                     e
                 ));
-                return Ok(GateVerification {
-                    diagnostics,
-                    syntax_clean,
-                    typecheck_ran: false,
-                });
+                None
             }
         };
 
-        let mut typecheck_ran = false;
-        match run_command_with_timeout(child, std::time::Duration::from_secs(10)) {
-            Ok(out) => {
-                typecheck_ran = true;
-                if !out.status.success() {
-                    parse_tsc_diagnostics(&out, relative_file_path, &mut diagnostics);
+        if let Some(child) = child {
+            match run_command_with_timeout(child, std::time::Duration::from_secs(10)) {
+                Ok(out) => {
+                    typecheck_ran = true;
+                    if !out.status.success() {
+                        parse_tsc_diagnostics(&out, relative_file_path, &mut diagnostics);
+                    }
+                }
+                Err(true) => {
+                    diagnostics.push(format!(
+                        "[Type Check Timeout] tsc process exceeded 10s limit on {}",
+                        relative_file_path
+                    ));
+                }
+                Err(false) => {
+                    diagnostics.push(format!(
+                        "[Type Check Failed] tsc process errored before completing on {}",
+                        relative_file_path
+                    ));
                 }
             }
-            Err(true) => {
-                diagnostics.push(format!(
-                    "[Type Check Timeout] tsc process exceeded 10s limit on {}",
-                    relative_file_path
-                ));
+        }
+
+        // Restore the pre-edit working tree exactly as verification found it.
+        match &original_bytes {
+            Some(bytes) => {
+                let _ = std::fs::write(&file_path, bytes);
             }
-            Err(false) => {
-                diagnostics.push(format!(
-                    "[Type Check Failed] tsc process errored before completing on {}",
-                    relative_file_path
-                ));
+            None => {
+                let _ = std::fs::remove_file(&file_path);
             }
         }
 
