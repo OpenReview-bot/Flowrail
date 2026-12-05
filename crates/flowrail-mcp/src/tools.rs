@@ -598,8 +598,8 @@ impl CorridorMcpEngine {
             &config,
         )?;
 
-        // Record frecency access
-        self.frecency.record_access(entry_symbol);
+        // Record frecency under the resolved canonical ID; ranking never reads the raw caller string
+        self.frecency.record_access(&plan.entry_gate_symbol);
 
         let detail_level = args
             .get("detail_level")
@@ -904,8 +904,8 @@ impl CorridorMcpEngine {
         }
         fs::write(&abs_path, &new_content)?;
 
-        // Record frecency and invalidate git cache
-        self.frecency.record_access(&rel_path);
+        // Record frecency under the gate's canonical symbol ID and invalidate git cache
+        self.frecency.record_access(&gate.node.symbol_id);
         self.git_resolver.invalidate();
 
         session.record_proposed_edit(
