@@ -351,12 +351,16 @@ impl CorridorSlicer {
         }
 
         if ordered.len() < reachable.len() {
-            let mut remaining: Vec<NodeIndex> = reachable
+            let remaining: HashSet<NodeIndex> = reachable
                 .into_iter()
                 .filter(|idx| !visited.contains(idx))
                 .collect();
-            remaining.sort_by_key(|&idx| distance_map.get(&idx).copied().unwrap_or(usize::MAX));
-            ordered.extend(remaining);
+            ordered.extend(order_cyclic_remainder(
+                graph,
+                target_idx,
+                &distance_map,
+                &remaining,
+            ));
         }
 
         ordered
@@ -434,6 +438,83 @@ fn compare_mutation_nodes(
     dist_a
         .cmp(&dist_b)
         .then_with(|| graph.graph[a].symbol_id.cmp(&graph.graph[b].symbol_id))
+}
+
+// Kahn leftovers sit in or downstream of cycles: condense their SCCs, order the
+// condensation DAG dependency-first, and sort members canonically within each SCC.
+fn order_cyclic_remainder(
+    graph: &CodebaseGraph,
+    target_idx: NodeIndex,
+    distance_map: &HashMap<NodeIndex, usize>,
+    remaining: &HashSet<NodeIndex>,
+) -> Vec<NodeIndex> {
+    let by_node = |a: &NodeIndex, b: &NodeIndex| {
+        compare_mutation_nodes(*a, *b, target_idx, distance_map, graph)
+    };
+
+    let mut component_of: HashMap<NodeIndex, usize> = HashMap::new();
+    let mut components: Vec<Vec<NodeIndex>> = Vec::new();
+    for scc in kosaraju_scc(&graph.graph) {
+        let mut members: Vec<NodeIndex> = scc
+            .into_iter()
+            .filter(|idx| remaining.contains(idx))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        members.sort_by(by_node);
+        let id = components.len();
+        for &member in &members {
+            component_of.insert(member, id);
+        }
+        components.push(members);
+    }
+
+    // Edge u -> v across components means v's component is mutated before u's.
+    let mut in_degrees: HashMap<usize, usize> = HashMap::new();
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+    for &u in remaining {
+        for edge in graph.graph.edges_directed(u, Direction::Outgoing) {
+            let v = edge.target();
+            let (Some(&cu), Some(&cv)) = (component_of.get(&u), component_of.get(&v)) else {
+                continue;
+            };
+            if cu != cv && seen_pairs.insert((cv, cu)) {
+                dependents.entry(cv).or_default().push(cu);
+                *in_degrees.entry(cu).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // A component's sort key is its canonically first member, so ready-set ties are stable.
+    let by_component = |a: &usize, b: &usize| by_node(&components[*a][0], &components[*b][0]);
+
+    let mut ready: Vec<usize> = (0..components.len())
+        .filter(|id| in_degrees.get(id).copied().unwrap_or(0) == 0)
+        .collect();
+    ready.sort_by(by_component);
+
+    let mut ordered = Vec::with_capacity(remaining.len());
+    while let Some(curr) = ready.first().copied() {
+        ready.remove(0);
+        ordered.extend(components[curr].iter().copied());
+        let mut newly_ready = Vec::new();
+        if let Some(deps) = dependents.get(&curr) {
+            for &dep in deps {
+                let deg = in_degrees.entry(dep).or_insert(0);
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
+                    newly_ready.push(dep);
+                }
+            }
+        }
+        newly_ready.sort_by(by_component);
+        ready.extend(newly_ready);
+        ready.sort_by(by_component);
+    }
+
+    ordered
 }
 
 fn advance_dependents(

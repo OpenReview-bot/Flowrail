@@ -301,6 +301,145 @@ fn test_mutation_dag_diamond_topological_ordering() {
     assert_eq!(plan.gates[2].node.symbol_id, ctrl.symbol_id);
 }
 
+fn cyclic_fixture_node(symbol_id: &str, display_name: &str, role: NodeRole) -> SemanticNode {
+    SemanticNode {
+        symbol_id: symbol_id.to_string(),
+        display_name: display_name.to_string(),
+        file_path: symbol_id
+            .split('#')
+            .next()
+            .unwrap_or("src/cyc/x.ts")
+            .to_string(),
+        byte_range: (0, 100),
+        line_range: (1, 10),
+        role,
+        signature_hash: format!("h_{}", display_name),
+        mutates_domain_state: false,
+        is_exported: true,
+    }
+}
+
+fn build_cyclic_mutation_graph() -> (CodebaseGraph, String, String) {
+    // Target T in a cycle with equally distant callers A and B (T<->A, T<->B);
+    // a second cycle C<->D depends on the first (C->A); F depends on both
+    // cycles (F->T, F->D) yet sits at distance 1 from T; entry E calls F.
+    let mut graph = CodebaseGraph::new();
+
+    let entry = cyclic_fixture_node(
+        "src/cyc/entry.ts#Entry.run",
+        "Entry.run",
+        NodeRole::EntryGate,
+    );
+    let facade = cyclic_fixture_node(
+        "src/cyc/facade.ts#Facade.run",
+        "Facade.run",
+        NodeRole::BusinessLogic,
+    );
+    let target = cyclic_fixture_node(
+        "src/cyc/target.ts#Target.apply",
+        "Target.apply",
+        NodeRole::BusinessLogic,
+    );
+    let alpha = cyclic_fixture_node(
+        "src/cyc/alpha.ts#Alpha.run",
+        "Alpha.run",
+        NodeRole::BusinessLogic,
+    );
+    let beta = cyclic_fixture_node(
+        "src/cyc/beta.ts#Beta.run",
+        "Beta.run",
+        NodeRole::BusinessLogic,
+    );
+    let consumer = cyclic_fixture_node(
+        "src/cyc/consumer.ts#Consumer.run",
+        "Consumer.run",
+        NodeRole::BusinessLogic,
+    );
+    let partner = cyclic_fixture_node(
+        "src/cyc/partner.ts#Partner.run",
+        "Partner.run",
+        NodeRole::BusinessLogic,
+    );
+
+    let e_idx = graph.add_node(entry.clone());
+    let f_idx = graph.add_node(facade);
+    let t_idx = graph.add_node(target.clone());
+    let a_idx = graph.add_node(alpha);
+    let b_idx = graph.add_node(beta);
+    let c_idx = graph.add_node(consumer);
+    let d_idx = graph.add_node(partner);
+
+    let edge = |graph: &mut CodebaseGraph, from, to| {
+        graph.add_edge(
+            from,
+            to,
+            SemanticEdge {
+                kind: EdgeKind::Calls,
+                call_site_line: 1,
+                is_dynamic_trace: false,
+                confidence: EdgeConfidence::Extracted,
+            },
+        );
+    };
+
+    edge(&mut graph, e_idx, f_idx);
+    edge(&mut graph, f_idx, t_idx);
+    edge(&mut graph, f_idx, d_idx);
+    edge(&mut graph, t_idx, a_idx);
+    edge(&mut graph, a_idx, t_idx);
+    edge(&mut graph, t_idx, b_idx);
+    edge(&mut graph, b_idx, t_idx);
+    edge(&mut graph, c_idx, a_idx);
+    edge(&mut graph, c_idx, d_idx);
+    edge(&mut graph, d_idx, c_idx);
+
+    (graph, entry.symbol_id, target.symbol_id)
+}
+
+#[test]
+fn test_mutation_plan_cyclic_graph_is_deterministic_and_dependency_aware() {
+    // SCC {Target, Alpha, Beta} first (target, then distance, then symbol),
+    // then SCC {Consumer, Partner}, then Facade, then Entry.
+    let expected: Vec<&str> = vec![
+        "src/cyc/target.ts#Target.apply",
+        "src/cyc/alpha.ts#Alpha.run",
+        "src/cyc/beta.ts#Beta.run",
+        "src/cyc/consumer.ts#Consumer.run",
+        "src/cyc/partner.ts#Partner.run",
+        "src/cyc/facade.ts#Facade.run",
+        "src/cyc/entry.ts#Entry.run",
+    ];
+
+    for run in 0..25 {
+        let (graph, entry, target) = build_cyclic_mutation_graph();
+        let plan = CorridorSlicer::slice(
+            &graph,
+            &entry,
+            SliceIntent::MutateContract,
+            Some(&target),
+            &PruningConfig::default(),
+        )
+        .expect("Slice must succeed");
+
+        let order: Vec<&str> = plan
+            .gates
+            .iter()
+            .map(|g| g.node.symbol_id.as_str())
+            .collect();
+        assert_eq!(
+            order, expected,
+            "run {} produced a non-deterministic or dependency-violating plan",
+            run
+        );
+
+        let pos = |sym: &str| order.iter().position(|s| *s == sym).unwrap();
+        // Inter-SCC dependency constraints: a callee's component precedes its callers'.
+        assert!(pos("src/cyc/alpha.ts#Alpha.run") < pos("src/cyc/consumer.ts#Consumer.run"));
+        assert!(pos("src/cyc/partner.ts#Partner.run") < pos("src/cyc/facade.ts#Facade.run"));
+        assert!(pos("src/cyc/facade.ts#Facade.run") < pos("src/cyc/entry.ts#Entry.run"));
+    }
+}
+
 #[test]
 fn test_slicer_suggests_trailing_dot_when_missing() {
     let mut graph = flowrail_core::graph::CodebaseGraph::new();
