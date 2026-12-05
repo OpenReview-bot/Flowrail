@@ -129,6 +129,7 @@ fn type_alias_contract(sig: &str) -> Vec<ExportedSymbolContract> {
         kind: ContractKind::TypeAlias,
         normalized_signature: sig.to_string(),
         signature_hash: "".to_string(),
+        inferred_return_evidence: None,
     }]
 }
 
@@ -243,6 +244,7 @@ fn test_contract_breaking_optional_parameter_becomes_required() {
         kind: ContractKind::FunctionSignature,
         normalized_signature: "function f(x?: number): void".to_string(),
         signature_hash: "hash_fn_1".to_string(),
+        inferred_return_evidence: None,
     }];
 
     let after = vec![ExportedSymbolContract {
@@ -250,6 +252,7 @@ fn test_contract_breaking_optional_parameter_becomes_required() {
         kind: ContractKind::FunctionSignature,
         normalized_signature: "function f(x: number): void".to_string(),
         signature_hash: "hash_fn_2".to_string(),
+        inferred_return_evidence: None,
     }];
 
     let diff = ContractHasher::diff_surfaces(&before, &after);
@@ -275,6 +278,7 @@ fn test_contract_breaking_default_initializer_removed() {
         kind: ContractKind::FunctionSignature,
         normalized_signature: "function f(x: number = 5): void".to_string(),
         signature_hash: "hash_fn_1".to_string(),
+        inferred_return_evidence: None,
     }];
 
     let after = vec![ExportedSymbolContract {
@@ -282,6 +286,7 @@ fn test_contract_breaking_default_initializer_removed() {
         kind: ContractKind::FunctionSignature,
         normalized_signature: "function f(x: number): void".to_string(),
         signature_hash: "hash_fn_2".to_string(),
+        inferred_return_evidence: None,
     }];
 
     let diff = ContractHasher::diff_surfaces(&before, &after);
@@ -300,6 +305,7 @@ fn test_contract_compatible_required_parameter_becomes_optional() {
         kind: ContractKind::FunctionSignature,
         normalized_signature: "function f(x: number): void".to_string(),
         signature_hash: "hash_fn_1".to_string(),
+        inferred_return_evidence: None,
     }];
 
     let after = vec![ExportedSymbolContract {
@@ -307,6 +313,7 @@ fn test_contract_compatible_required_parameter_becomes_optional() {
         kind: ContractKind::FunctionSignature,
         normalized_signature: "function f(x?: number): void".to_string(),
         signature_hash: "hash_fn_2".to_string(),
+        inferred_return_evidence: None,
     }];
 
     let diff = ContractHasher::diff_surfaces(&before, &after);
@@ -326,6 +333,7 @@ fn test_contract_compatible_trailing_default_parameter_added() {
         kind: ContractKind::FunctionSignature,
         normalized_signature: "function fetchUser(userId: string): Promise<User>".to_string(),
         signature_hash: "hash_fn_1".to_string(),
+        inferred_return_evidence: None,
     }];
 
     let after = vec![ExportedSymbolContract {
@@ -334,6 +342,7 @@ fn test_contract_compatible_trailing_default_parameter_added() {
         normalized_signature:
             "function fetchUser(userId: string, retries: number = 3): Promise<User>".to_string(),
         signature_hash: "hash_fn_2".to_string(),
+        inferred_return_evidence: None,
     }];
 
     let diff = ContractHasher::diff_surfaces(&before, &after);
@@ -473,18 +482,21 @@ fn test_diff_surfaces_multiline_template_literal_property_is_breaking() {
         kind: ContractKind::Interface,
         normalized_signature: "interface Status { value: `a\nb`; }".to_string(),
         signature_hash: String::new(),
+        inferred_return_evidence: None,
     }];
     let same = vec![ExportedSymbolContract {
         symbol_name: "Status".to_string(),
         kind: ContractKind::Interface,
         normalized_signature: "interface Status { value: `a\nb`; }".to_string(),
         signature_hash: String::new(),
+        inferred_return_evidence: None,
     }];
     let changed = vec![ExportedSymbolContract {
         symbol_name: "Status".to_string(),
         kind: ContractKind::Interface,
         normalized_signature: "interface Status { value: `a\nc`; }".to_string(),
         signature_hash: String::new(),
+        inferred_return_evidence: None,
     }];
 
     let unchanged_diff = ContractHasher::diff_surfaces(&before, &same);
