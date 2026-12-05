@@ -120,6 +120,12 @@ impl McpStdioServer {
                         }
                     }
                 }),
+                // Base-protocol liveness check: empty result, id echoed back.
+                "ping" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {}
+                }),
                 "tools/list" => json!({
                     "jsonrpc": "2.0",
                     "id": id,

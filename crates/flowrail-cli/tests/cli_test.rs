@@ -357,6 +357,73 @@ fn test_cli_slice_rejects_invalid_intent() {
 }
 
 #[test]
+fn test_cli_mcp_stdio_ping() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let guard = TempDirGuard::new("flowrail_mcp_stdio_test");
+    let temp_dir = guard.path();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(temp_dir.to_str().unwrap())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("flowrail mcp should spawn");
+
+    {
+        let stdin = child.stdin.as_mut().expect("child stdin should be piped");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"test","version":"0"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":"abc","method":"ping"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"bogus/method"}}"#
+        )
+        .unwrap();
+    } // dropping stdin delivers EOF so the server loop exits
+
+    let output = child
+        .wait_with_output()
+        .expect("flowrail mcp should exit at EOF");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let responses: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each stdout line is one JSON-RPC response"))
+        .collect();
+
+    // The notification must not produce a response: 4 requests -> exactly 4 lines.
+    assert_eq!(responses.len(), 4, "unexpected stdout: {}", stdout);
+    assert_eq!(responses[0]["id"], 1);
+    assert!(responses[0]["result"].is_object());
+
+    // ping returns an empty result object with the id preserved (integer and string ids).
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["result"], serde_json::json!({}));
+    assert!(responses[1].get("error").is_none());
+    assert_eq!(responses[2]["id"], "abc");
+    assert_eq!(responses[2]["result"], serde_json::json!({}));
+    assert!(responses[2].get("error").is_none());
+
+    // Unknown methods still get Method not found.
+    assert_eq!(responses[3]["id"], 3);
+    assert_eq!(responses[3]["error"]["code"], -32601);
+}
+
+#[test]
 fn test_cli_init_updates_gitignore_idempotently() {
     let guard = TempDirGuard::new("flowrail_gitignore_test");
     let temp_dir = guard.path();
