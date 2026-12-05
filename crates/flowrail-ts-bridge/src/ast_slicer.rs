@@ -1,8 +1,10 @@
 use anyhow::{Result, anyhow};
 use flowrail_core::contract::{ContractHasher, ContractKind, ExportedSymbolContract};
 use oxc_allocator::Allocator;
+use oxc_ast::AstKind;
 use oxc_ast::ast::{Declaration, ImportDeclarationSpecifier, ImportOrExportKind, Statement};
 use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use std::path::Path;
 
@@ -30,6 +32,21 @@ pub struct ImportSpecifierDetail {
     pub imported_name: String,
     pub local_name: String,
     pub is_type_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceUse {
+    Call,
+    Type,
+    Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedReference {
+    pub target_name: String,
+    pub byte_offset: usize,
+    pub line: usize,
+    pub reference_use: ReferenceUse,
 }
 
 pub struct TsAstSlicer;
@@ -102,6 +119,63 @@ impl TsAstSlicer {
         }
 
         Ok(contracts)
+    }
+
+    /// Resolves references to top-level declarations of the same file via oxc semantic
+    /// analysis, so intra-file dependencies need no name-substring heuristics: shadowed
+    /// identifiers resolve to their local binding and string mentions are not references.
+    pub fn extract_same_file_references(
+        file_path: &Path,
+        source_text: &str,
+    ) -> Result<Vec<ExtractedReference>> {
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(file_path)
+            .unwrap_or_default()
+            .with_typescript(true);
+        let ret = Parser::new(&allocator, source_text, source_type).parse();
+        let semantic = SemanticBuilder::new().build(&ret.program).semantic;
+
+        let line_starts = Self::compute_line_starts(source_text);
+        let symbols = semantic.symbols();
+        let scopes = semantic.scopes();
+        let nodes = semantic.nodes();
+
+        let mut references = Vec::new();
+        for symbol_id in scopes.iter_bindings_in(scopes.root_scope_id()) {
+            // Import bindings resolve to other files; only same-file declarations count here.
+            let declaration_kind = nodes.kind(symbols.get_declaration(symbol_id));
+            if matches!(
+                declaration_kind,
+                AstKind::ImportSpecifier(_)
+                    | AstKind::ImportDefaultSpecifier(_)
+                    | AstKind::ImportNamespaceSpecifier(_)
+            ) {
+                continue;
+            }
+
+            let target_name = symbols.get_name(symbol_id).to_string();
+            for reference in symbols.get_resolved_references(symbol_id) {
+                let byte_offset = nodes.get_node(reference.node_id()).span().start as usize;
+                let reference_use = match nodes
+                    .parent_id(reference.node_id())
+                    .map(|parent_id| nodes.kind(parent_id))
+                {
+                    Some(AstKind::CallExpression(_)) | Some(AstKind::NewExpression(_)) => {
+                        ReferenceUse::Call
+                    }
+                    Some(AstKind::TSTypeReference(_)) => ReferenceUse::Type,
+                    _ => ReferenceUse::Value,
+                };
+                references.push(ExtractedReference {
+                    target_name: target_name.clone(),
+                    byte_offset,
+                    line: Self::byte_to_line(&line_starts, byte_offset),
+                    reference_use,
+                });
+            }
+        }
+
+        Ok(references)
     }
 
     pub fn compute_file_contract_hash(file_path: &Path, source_text: &str) -> Result<String> {
@@ -461,7 +535,12 @@ fn extract_default_class_contract(
     cls: &oxc_ast::ast::Class,
     source_text: &str,
 ) -> ExportedSymbolContract {
-    let class_surface = extract_class_public_surface(cls, DEFAULT_EXPORT_NAME, source_text);
+    let header = replace_local_name(
+        source_text,
+        (cls.span.start as usize, cls.body.span.start as usize),
+        cls.id.as_ref().map(|id| id.span),
+    );
+    let class_surface = format_class_public_surface(cls, &header, source_text);
     let hash = blake3::hash(class_surface.as_bytes()).to_hex().to_string();
     ExportedSymbolContract {
         symbol_name: DEFAULT_EXPORT_NAME.to_string(),
@@ -568,7 +647,7 @@ fn extract_class_contract(
     let name = id.name.to_string();
     let raw_slice = &source_text[cls.span.start as usize..cls.span.end as usize];
     let hash = blake3::hash(raw_slice.as_bytes()).to_hex().to_string();
-    let class_surface = extract_class_public_surface(cls, &name, source_text);
+    let class_surface = extract_class_public_surface(cls, source_text);
 
     Some(ExportedSymbolContract {
         symbol_name: name,
@@ -578,9 +657,15 @@ fn extract_class_contract(
     })
 }
 
-fn extract_class_public_surface(
+fn extract_class_public_surface(cls: &oxc_ast::ast::Class, source_text: &str) -> String {
+    // Heritage belongs to identity: a base swap can silently drop inherited public members.
+    let header = &source_text[cls.span.start as usize..cls.body.span.start as usize];
+    format_class_public_surface(cls, header, source_text)
+}
+
+fn format_class_public_surface(
     cls: &oxc_ast::ast::Class,
-    class_name: &str,
+    header: &str,
     source_text: &str,
 ) -> String {
     let mut member_sigs = Vec::new();
@@ -589,7 +674,7 @@ fn extract_class_public_surface(
             member_sigs.push(sig);
         }
     }
-    format!("class {} {{ {} }}", class_name, member_sigs.join("; "))
+    format!("{} {{ {} }}", header.trim(), member_sigs.join("; "))
 }
 
 fn extract_class_element_signature(
