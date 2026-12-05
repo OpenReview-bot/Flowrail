@@ -4,7 +4,7 @@ use flowrail_mcp::tools::CorridorMcpEngine;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn temp_dir(prefix: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -29,8 +29,8 @@ fn run_session(input: &str) -> Vec<Value> {
     )
 }
 
-fn run_session_with_engine(graph: CodebaseGraph, dir: &PathBuf, input: &str) -> Vec<Value> {
-    let engine = CorridorMcpEngine::new(dir.clone(), graph, false);
+fn run_session_with_engine(graph: CodebaseGraph, dir: &Path, input: &str) -> Vec<Value> {
+    let engine = CorridorMcpEngine::new(dir.to_path_buf(), graph, false);
     let mut server = McpStdioServer::new(engine);
     let mut out: Vec<u8> = Vec::new();
     server
