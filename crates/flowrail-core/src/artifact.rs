@@ -564,7 +564,9 @@ impl FlowrailArtifact {
         if let Some(r) = git {
             for (path, status) in r.get_all_statuses() {
                 match status {
-                    GitFileStatus::Modified => modified.push(path),
+                    GitFileStatus::Modified
+                    | GitFileStatus::Conflicted
+                    | GitFileStatus::TypeChanged => modified.push(path),
                     GitFileStatus::Staged => staged.push(path),
                     GitFileStatus::Untracked => untracked.push(path),
                     GitFileStatus::Clean => {}

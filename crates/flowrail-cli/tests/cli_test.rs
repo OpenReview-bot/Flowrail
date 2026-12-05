@@ -427,6 +427,86 @@ fn test_cli_slice_rejects_invalid_intent() {
 }
 
 #[test]
+fn test_cli_doctor_nonexistent_workspace_fails_and_is_not_created() {
+    let guard = TempDirGuard::new("flowrail_doctor_missing_test");
+    let missing = guard.path().join("does-not-exist");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(missing.to_str().unwrap())
+        .arg("doctor")
+        .output()
+        .expect("flowrail doctor should run");
+
+    assert!(
+        !output.status.success(),
+        "doctor on a nonexistent workspace must fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("does not exist"),
+        "expected an actionable missing-workspace error, got: {}",
+        stderr
+    );
+    assert!(
+        !missing.exists(),
+        "doctor must not create the missing workspace directory"
+    );
+}
+
+#[test]
+fn test_cli_doctor_regular_file_workspace_fails() {
+    let guard = TempDirGuard::new("flowrail_doctor_file_test");
+    let file_path = guard.path().join("not-a-dir.txt");
+    std::fs::write(&file_path, "plain file").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(file_path.to_str().unwrap())
+        .arg("doctor")
+        .output()
+        .expect("flowrail doctor should run");
+
+    assert!(
+        !output.status.success(),
+        "doctor on a regular-file workspace must fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not a directory"),
+        "expected a not-a-directory error, got: {}",
+        stderr
+    );
+}
+
+#[test]
+fn test_cli_doctor_empty_workspace_reports_empty_status() {
+    let guard = TempDirGuard::new("flowrail_doctor_empty_test");
+    let empty_dir = guard.path();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(empty_dir.to_str().unwrap())
+        .arg("doctor")
+        .output()
+        .expect("flowrail doctor should run");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Flowrail System Doctor"));
+    assert!(stdout.contains("Total Semantic Nodes: 0"));
+    assert!(
+        stdout.contains("no semantic nodes found"),
+        "empty workspace must get an accurate empty status, got: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("All systems operational"),
+        "empty workspace must not be reported as fully healthy"
+    );
+}
+
+#[test]
 fn test_cli_mcp_stdio_ping() {
     use std::io::Write;
     use std::process::Stdio;
