@@ -194,6 +194,16 @@ fn epoch_to_iso8601(epoch_secs: u64) -> String {
     )
 }
 
+/// Canonical workspace-relative identity of a grounded file reference:
+/// forward slashes and no leading `./`, so separator spelling cannot change identity.
+fn canonical_grounded_path(path: &str) -> String {
+    let mut p = path.replace('\\', "/");
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest.to_string();
+    }
+    p
+}
+
 impl FlowrailArtifact {
     pub fn from_plan(
         plan: &CorridorPlan,
@@ -205,8 +215,15 @@ impl FlowrailArtifact {
             .unwrap_or_default()
             .as_secs();
 
+        // Content-addressed identity: distinct plan content must never share an
+        // artifact file, even when generated within the same second.
+        let plan_json = serde_json::to_string(plan).unwrap_or_default();
         let artifact_hash = blake3::hash(
-            format!("{}:{}:{}", plan.corridor_id, plan.entry_gate_symbol, now).as_bytes(),
+            format!(
+                "{}:{}:{}",
+                plan.corridor_id, plan.entry_gate_symbol, plan_json
+            )
+            .as_bytes(),
         )
         .to_hex();
         let artifact_id = format!("art-plan-{}", &artifact_hash[..12]);
@@ -547,7 +564,9 @@ impl FlowrailArtifact {
         if let Some(r) = git {
             for (path, status) in r.get_all_statuses() {
                 match status {
-                    GitFileStatus::Modified => modified.push(path),
+                    GitFileStatus::Modified
+                    | GitFileStatus::Conflicted
+                    | GitFileStatus::TypeChanged => modified.push(path),
                     GitFileStatus::Staged => staged.push(path),
                     GitFileStatus::Untracked => untracked.push(path),
                     GitFileStatus::Clean => {}
@@ -848,9 +867,10 @@ impl FlowrailArtifact {
             valid_files.insert(f.clone());
         }
 
-        // 1. Anti-Hallucination Gate: Verify all symbols cited exist
+        // 1. Anti-Hallucination Gate: grounded symbols must be exact canonical identities;
+        // a substring fragment is not evidence of identity (and "" is a substring of everything).
         for sym in &enrichment.anti_slop_contract.grounded_symbols {
-            if !valid_symbols.contains(sym) && !valid_symbols.iter().any(|v| v.contains(sym)) {
+            if sym.is_empty() || !valid_symbols.contains(sym) {
                 bail!(
                     "HALLUCINATED_SYMBOL_REJECTED: Symbol '{}' does not physically exist \
                     in the deterministic corridor graph. AI enrichment must be strictly grounded.",
@@ -859,11 +879,15 @@ impl FlowrailArtifact {
             }
         }
 
-        // 2. Anti-Hallucination Gate: Verify all files cited exist
+        // 2. Anti-Hallucination Gate: grounded files must resolve to a canonical
+        // workspace-relative path; suffix matches in either direction are not identity.
+        let valid_files: HashSet<String> = valid_files
+            .iter()
+            .map(|f| canonical_grounded_path(f))
+            .collect();
         for f in &enrichment.anti_slop_contract.grounded_files {
-            if !valid_files.contains(f)
-                && !valid_files.iter().any(|v| v.ends_with(f) || f.ends_with(v))
-            {
+            let canonical = canonical_grounded_path(f);
+            if canonical.is_empty() || !valid_files.contains(&canonical) {
                 bail!(
                     "HALLUCINATED_FILE_REJECTED: File '{}' does not physically exist in the \
                     deterministic corridor gates or git status. AI enrichment must be strictly grounded.",

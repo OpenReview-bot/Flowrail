@@ -153,6 +153,163 @@ fn test_cli_init() {
     assert!(temp_dir.join("mcp_config.json").exists());
 }
 
+// Minimal TOML basic-string array parser: just enough to verify the
+// generated Codex config round-trips its `args` values exactly.
+fn parse_toml_args(config: &str) -> Vec<String> {
+    let start = config.find("args = [").expect("args array present") + "args = [".len();
+    let mut chars = config[start..].chars().peekable();
+    let mut values = Vec::new();
+    loop {
+        match chars.next() {
+            Some(']') | None => break,
+            Some('"') => {
+                let mut value = String::new();
+                loop {
+                    match chars.next().expect("unterminated TOML string") {
+                        '"' => break,
+                        '\\' => match chars.next().expect("unterminated escape") {
+                            'b' => value.push('\u{8}'),
+                            't' => value.push('\t'),
+                            'n' => value.push('\n'),
+                            'f' => value.push('\u{c}'),
+                            'r' => value.push('\r'),
+                            '"' => value.push('"'),
+                            '\\' => value.push('\\'),
+                            kind @ ('u' | 'U') => {
+                                let digits = if kind == 'u' { 4 } else { 8 };
+                                let hex: String = chars.by_ref().take(digits).collect();
+                                let code = u32::from_str_radix(&hex, 16)
+                                    .unwrap_or_else(|_| panic!("invalid hex escape: {hex}"));
+                                value.push(
+                                    char::from_u32(code)
+                                        .unwrap_or_else(|| panic!("invalid code point: {code}")),
+                                );
+                            }
+                            other => panic!("invalid TOML escape: \\{other}"),
+                        },
+                        c => value.push(c),
+                    }
+                }
+                values.push(value);
+            }
+            Some(c) if c == ',' || c.is_whitespace() => {}
+            Some(other) => panic!("unexpected character in args array: {other}"),
+        }
+    }
+    values
+}
+
+#[test]
+fn test_cli_init_codex_config_round_trips_workspace_path() {
+    for name in [
+        "plain-workspace",
+        "quo\"ted",
+        "back\\slash",
+        "C:\\Users\\test",
+        "ünïcode مساحة",
+    ] {
+        let guard = TempDirGuard::new("flowrail_codex_escape");
+        let ws = guard.path().join(name);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+            .arg("--workspace")
+            .arg(&ws)
+            .arg("init")
+            .arg("--target")
+            .arg("codex")
+            .arg("--force")
+            .output()
+            .expect("flowrail init should run");
+        assert!(
+            output.status.success(),
+            "init failed for workspace name {name:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let config = std::fs::read_to_string(ws.join(".codex/config.toml")).unwrap();
+        let expected = std::fs::canonicalize(&ws)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            parse_toml_args(&config),
+            vec!["--workspace".to_string(), expected, "mcp".to_string()],
+            "workspace path did not round-trip for dir name {name:?}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_init_rejects_unknown_target() {
+    let guard = TempDirGuard::new("flowrail_init_bad_target");
+    let temp_dir = guard.path();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(temp_dir.to_str().unwrap())
+        .arg("init")
+        .arg("--target")
+        .arg("typo")
+        .output()
+        .expect("flowrail init should run");
+
+    assert!(!output.status.success(), "unknown target must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cursor") && stderr.contains("antigravity"),
+        "error must list valid targets, got: {}",
+        stderr
+    );
+    assert_eq!(
+        std::fs::read_dir(temp_dir).unwrap().count(),
+        0,
+        "unknown target must leave the workspace untouched"
+    );
+}
+
+#[test]
+fn test_cli_init_supported_targets() {
+    let cases: [(&str, &str); 9] = [
+        ("cursor", ".cursor/mcp.json"),
+        ("claude", ".mcp.json"),
+        ("codex", ".codex/config.toml"),
+        ("opencode", ".opencode/opencode.json"),
+        ("windsurf", ".windsurf/mcp_config.json"),
+        ("zed", ".zed/settings.json"),
+        ("vscode", ".vscode/mcp.json"),
+        ("antigravity", "mcp_config.json"),
+        ("all", ".flowrail/mcp.json"),
+    ];
+
+    for (target, expected_file) in cases {
+        let guard = TempDirGuard::new("flowrail_init_target");
+        let temp_dir = guard.path();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+            .arg("--workspace")
+            .arg(temp_dir.to_str().unwrap())
+            .arg("init")
+            .arg("--target")
+            .arg(target)
+            .output()
+            .expect("flowrail init should run");
+
+        assert!(
+            output.status.success(),
+            "target '{}' must initialize: {}",
+            target,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            temp_dir.join(expected_file).exists(),
+            "target '{}' must create {}",
+            target,
+            expected_file
+        );
+    }
+}
+
 #[test]
 fn test_cli_artifact_lifecycle() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -267,6 +424,153 @@ fn test_cli_slice_rejects_invalid_intent() {
         "expected invalid intent error, got: {}",
         stderr
     );
+}
+
+#[test]
+fn test_cli_doctor_nonexistent_workspace_fails_and_is_not_created() {
+    let guard = TempDirGuard::new("flowrail_doctor_missing_test");
+    let missing = guard.path().join("does-not-exist");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(missing.to_str().unwrap())
+        .arg("doctor")
+        .output()
+        .expect("flowrail doctor should run");
+
+    assert!(
+        !output.status.success(),
+        "doctor on a nonexistent workspace must fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("does not exist"),
+        "expected an actionable missing-workspace error, got: {}",
+        stderr
+    );
+    assert!(
+        !missing.exists(),
+        "doctor must not create the missing workspace directory"
+    );
+}
+
+#[test]
+fn test_cli_doctor_regular_file_workspace_fails() {
+    let guard = TempDirGuard::new("flowrail_doctor_file_test");
+    let file_path = guard.path().join("not-a-dir.txt");
+    std::fs::write(&file_path, "plain file").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(file_path.to_str().unwrap())
+        .arg("doctor")
+        .output()
+        .expect("flowrail doctor should run");
+
+    assert!(
+        !output.status.success(),
+        "doctor on a regular-file workspace must fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not a directory"),
+        "expected a not-a-directory error, got: {}",
+        stderr
+    );
+}
+
+#[test]
+fn test_cli_doctor_empty_workspace_reports_empty_status() {
+    let guard = TempDirGuard::new("flowrail_doctor_empty_test");
+    let empty_dir = guard.path();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(empty_dir.to_str().unwrap())
+        .arg("doctor")
+        .output()
+        .expect("flowrail doctor should run");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Flowrail System Doctor"));
+    assert!(stdout.contains("Total Semantic Nodes: 0"));
+    assert!(
+        stdout.contains("no semantic nodes found"),
+        "empty workspace must get an accurate empty status, got: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("All systems operational"),
+        "empty workspace must not be reported as fully healthy"
+    );
+}
+
+#[test]
+fn test_cli_mcp_stdio_ping() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let guard = TempDirGuard::new("flowrail_mcp_stdio_test");
+    let temp_dir = guard.path();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+        .arg("--workspace")
+        .arg(temp_dir.to_str().unwrap())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("flowrail mcp should spawn");
+
+    {
+        let stdin = child.stdin.as_mut().expect("child stdin should be piped");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"test","version":"0"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":"abc","method":"ping"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"bogus/method"}}"#
+        )
+        .unwrap();
+    } // dropping stdin delivers EOF so the server loop exits
+
+    let output = child
+        .wait_with_output()
+        .expect("flowrail mcp should exit at EOF");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let responses: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each stdout line is one JSON-RPC response"))
+        .collect();
+
+    // The notification must not produce a response: 4 requests -> exactly 4 lines.
+    assert_eq!(responses.len(), 4, "unexpected stdout: {}", stdout);
+    assert_eq!(responses[0]["id"], 1);
+    assert!(responses[0]["result"].is_object());
+
+    // ping returns an empty result object with the id preserved (integer and string ids).
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["result"], serde_json::json!({}));
+    assert!(responses[1].get("error").is_none());
+    assert_eq!(responses[2]["id"], "abc");
+    assert_eq!(responses[2]["result"], serde_json::json!({}));
+    assert!(responses[2].get("error").is_none());
+
+    // Unknown methods still get Method not found.
+    assert_eq!(responses[3]["id"], 3);
+    assert_eq!(responses[3]["error"]["code"], -32601);
 }
 
 #[test]
