@@ -315,6 +315,61 @@ fn test_rollback_newly_created_file_deletes_file() {
 }
 
 #[test]
+fn test_propose_edit_unreadable_original_rejects_and_preserves_bytes() {
+    let guard = TempDirGuard::new("flowrail_mcp_unreadable");
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src/checkout")).unwrap();
+
+    let file_path = "src/checkout/checkout.controller.ts";
+    let abs_path = temp_dir.join(file_path);
+    let original_bytes: Vec<u8> = b"export class CheckoutController {}\n\xff\xfe\x00".to_vec();
+    fs::write(&abs_path, &original_bytes).unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    let symbol_id = format!("{}#CheckoutController.processCheckout", file_path);
+    graph.upsert_node(SemanticNode {
+        symbol_id: symbol_id.clone(),
+        display_name: "CheckoutController.processCheckout".to_string(),
+        file_path: file_path.to_string(),
+        byte_range: (0, 100),
+        line_range: (1, 5),
+        role: NodeRole::EntryGate,
+        signature_hash: "hash_init".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+
+    let mut engine = CorridorMcpEngine::new(temp_dir.clone(), graph, false);
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": symbol_id,
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+
+    let edit_res = engine.dispatch_tool(
+        "corridor_propose_edit",
+        &json!({
+            "gate_index": 0,
+            "new_file_content": "export class CheckoutController { /* replaced */ }\n"
+        }),
+    );
+    assert!(
+        edit_res.is_err(),
+        "propose_edit on an unreadable original must be rejected, got: {:?}",
+        edit_res
+    );
+    assert_eq!(
+        fs::read(&abs_path).unwrap(),
+        original_bytes,
+        "original bytes must be untouched after a rejected propose_edit"
+    );
+}
+
+#[test]
 fn test_mcp_artifact_export_and_enrichment() {
     let guard = TempDirGuard::new("flowrail_mcp_art");
     let temp_dir = guard.path().to_path_buf();
@@ -541,6 +596,159 @@ fn test_mcp_borrowed_patterns_confidence_detail_level_and_def_first() {
     let _ = fs::remove_dir_all(temp_dir);
 }
 
+fn two_entry_engine(temp_dir: &std::path::Path) -> CorridorMcpEngine {
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    fs::write(
+        temp_dir.join("src/a.ts"),
+        "export function alpha(): string {\n    return 'a';\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        temp_dir.join("src/b.ts"),
+        "export function beta(): string {\n    return 'b';\n}\n",
+    )
+    .unwrap();
+
+    let mut graph = CodebaseGraph::new();
+    for (file, name) in [("src/a.ts", "alpha"), ("src/b.ts", "beta")] {
+        graph.upsert_node(SemanticNode {
+            symbol_id: format!("{}#{}", file, name),
+            display_name: name.to_string(),
+            file_path: file.to_string(),
+            byte_range: (0, 30),
+            line_range: (1, 3),
+            role: NodeRole::EntryGate,
+            signature_hash: format!("h_{}", name),
+            mutates_domain_state: false,
+            is_exported: true,
+        });
+    }
+    CorridorMcpEngine::new(temp_dir.to_path_buf(), graph, false)
+}
+
+#[test]
+fn test_second_open_rejected_while_checkpoints_outstanding() {
+    let guard = TempDirGuard::new("flowrail_mcp_open_conflict");
+    let temp_dir = guard.path().to_path_buf();
+    let mut engine = two_entry_engine(&temp_dir);
+
+    // Open corridor A and apply an edit (checkpoint recorded, file mutated on disk)
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/a.ts#alpha", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export function alpha(): string {\n    return 'a-edited';\n}\n"
+            }),
+        )
+        .unwrap();
+
+    let state_file = temp_dir.join(".corridor/active_session.json");
+    let state_bytes_before = fs::read(&state_file).unwrap();
+    let edited_bytes_before = fs::read(temp_dir.join("src/a.ts")).unwrap();
+
+    // Second open must be rejected while the first session has outstanding checkpoints
+    let res = engine.dispatch_tool(
+        "corridor_open",
+        &json!({ "entry_symbol": "src/b.ts#beta", "intent": "READ_FLOW" }),
+    );
+    assert!(
+        res.is_err(),
+        "Opening a new corridor must not silently discard an active edit session"
+    );
+    assert!(
+        res.err()
+            .unwrap()
+            .to_string()
+            .contains("ACTIVE_SESSION_CONFLICT"),
+        "Rejection must name the active-session conflict"
+    );
+
+    // The rejection leaves the first session's persisted state and edited file untouched
+    assert_eq!(fs::read(&state_file).unwrap(), state_bytes_before);
+    assert_eq!(
+        fs::read(temp_dir.join("src/a.ts")).unwrap(),
+        edited_bytes_before
+    );
+
+    // First session remains recoverable: rollback still restores the original bytes
+    engine
+        .dispatch_tool("corridor_abort_or_rollback", &json!({ "to_gate_index": 0 }))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("src/a.ts")).unwrap(),
+        "export function alpha(): string {\n    return 'a';\n}\n"
+    );
+}
+
+#[test]
+fn test_second_open_allowed_without_outstanding_checkpoints() {
+    let guard = TempDirGuard::new("flowrail_mcp_open_transitions");
+    let temp_dir = guard.path().to_path_buf();
+    let mut engine = two_entry_engine(&temp_dir);
+
+    // Open with no edits recorded: nothing to lose, replacement is allowed
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/a.ts#alpha", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/b.ts#beta", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+
+    // Complete the second session: a completed session may be replaced
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export function beta(): string {\n    return 'b-edited';\n}\n"
+            }),
+        )
+        .unwrap();
+    let adv = engine
+        .dispatch_tool("corridor_advance_gate", &json!({}))
+        .unwrap();
+    assert!(adv.contains("Completed"));
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/a.ts#alpha", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+
+    // Roll the third session fully back: a rolled-back session may be replaced
+    engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export function alpha(): string {\n    return 'a-edited';\n}\n"
+            }),
+        )
+        .unwrap();
+    engine
+        .dispatch_tool("corridor_abort_or_rollback", &json!({ "to_gate_index": 0 }))
+        .unwrap();
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({ "entry_symbol": "src/b.ts#beta", "intent": "READ_FLOW" }),
+        )
+        .unwrap();
+}
+
 #[test]
 fn test_propose_edit_dry_run_targeted_edits_diff_and_diagnostics_scope() {
     let temp_dir =
@@ -639,4 +847,192 @@ fn test_propose_edit_dry_run_targeted_edits_diff_and_diagnostics_scope() {
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+/// Locates a real TypeScript install for the full-typecheck fixture: the
+/// ecommerce fixture's pinned devDependency, an explicit override, or a
+/// global npm install. Returns None when no real tsc is available.
+fn locate_typescript() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("FLOWRAIL_TEST_TYPESCRIPT_DIR") {
+        let p = PathBuf::from(dir);
+        if p.join("bin/tsc").exists() {
+            return Some(p);
+        }
+    }
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/Flowrail-Full-Specs/fixtures/ecommerce-trap/node_modules/typescript");
+    if fixture.join("bin/tsc").exists() {
+        return Some(fixture);
+    }
+    if let Ok(out) = std::process::Command::new("npm")
+        .args(["root", "-g"])
+        .output()
+    {
+        let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let p = PathBuf::from(root).join("typescript");
+        if p.join("bin/tsc").exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Links the located TypeScript install into the fixture workspace so the
+/// verifier's `npx tsc` resolves it locally without any network access.
+fn link_typescript(workspace: &std::path::Path, ts_dir: &std::path::Path) {
+    let bin_dir = workspace.join("node_modules/.bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    std::os::unix::fs::symlink(ts_dir, workspace.join("node_modules/typescript")).unwrap();
+    std::os::unix::fs::symlink("../typescript/bin/tsc", bin_dir.join("tsc")).unwrap();
+}
+
+fn counter_fixture(guard: &TempDirGuard) -> (String, PathBuf) {
+    let temp_dir = guard.path().to_path_buf();
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+    fs::write(
+        temp_dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2022","lib":["ES2022"],"types":[]},"include":["src"]}"#,
+    )
+    .unwrap();
+    let file_path = "src/counter.ts";
+    let abs_path = temp_dir.join(file_path);
+    fs::write(&abs_path, "export const count: number = 1;\n").unwrap();
+    (file_path.to_string(), abs_path)
+}
+
+fn counter_engine(temp_dir: PathBuf, file_path: &str, full_typecheck: bool) -> CorridorMcpEngine {
+    let mut graph = CodebaseGraph::new();
+    graph.upsert_node(SemanticNode {
+        symbol_id: format!("{}#count", file_path),
+        display_name: "count".to_string(),
+        file_path: file_path.to_string(),
+        byte_range: (0, 32),
+        line_range: (1, 1),
+        role: NodeRole::EntryGate,
+        signature_hash: "hash_init".to_string(),
+        mutates_domain_state: false,
+        is_exported: true,
+    });
+    let mut engine = CorridorMcpEngine::new(temp_dir, graph, full_typecheck);
+    engine
+        .dispatch_tool(
+            "corridor_open",
+            &json!({
+                "entry_symbol": format!("{}#count", file_path),
+                "intent": "READ_FLOW"
+            }),
+        )
+        .unwrap();
+    engine
+}
+
+#[test]
+fn test_full_typecheck_gate_verifies_proposed_bytes() {
+    let Some(ts_dir) = locate_typescript() else {
+        eprintln!(
+            "SKIP: no real TypeScript install found (ecommerce fixture deps, \
+             FLOWRAIL_TEST_TYPESCRIPT_DIR, or a global npm install)"
+        );
+        return;
+    };
+    let guard = TempDirGuard::new("flowrail_mcp_full_tsc");
+    let (file_path, _abs_path) = counter_fixture(&guard);
+    link_typescript(guard.path(), &ts_dir);
+    let mut engine = counter_engine(guard.path().to_path_buf(), &file_path, true);
+
+    // A syntax-valid edit with a semantic error (TS2322) must NOT be cleared
+    // by the full-typecheck gate: the compiler has to see the proposed bytes,
+    // not the valid file still on disk.
+    let bad_res = engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export const count: number = 'wrong';\n"
+            }),
+        )
+        .unwrap();
+    let bad_json: Value = serde_json::from_str(&bad_res).unwrap();
+    assert_eq!(bad_json["typecheck_ran"], true);
+    assert_eq!(
+        bad_json["diagnostics_clean"], false,
+        "TS2322 candidate must not be reported clean: {}",
+        bad_res
+    );
+    assert!(
+        bad_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.as_str().unwrap().contains("TS2322")),
+        "Diagnostics must carry the compiler's TS2322 for the proposed bytes: {}",
+        bad_res
+    );
+
+    // The blocked gate cannot advance on the dirty verdict.
+    assert!(
+        engine
+            .dispatch_tool("corridor_advance_gate", &json!({}))
+            .is_err(),
+        "Advance must refuse a gate with unresolved TS2322 diagnostics"
+    );
+
+    // A corrected edit is evaluated against its own bytes and clears the gate.
+    let good_res = engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": "export const count: number = 2;\n"
+            }),
+        )
+        .unwrap();
+    let good_json: Value = serde_json::from_str(&good_res).unwrap();
+    assert_eq!(
+        good_json["diagnostics_clean"], true,
+        "Corrected candidate must typecheck clean: {}",
+        good_res
+    );
+
+    let adv_res = engine
+        .dispatch_tool("corridor_advance_gate", &json!({}))
+        .unwrap();
+    assert!(adv_res.contains("Completed"));
+}
+
+#[test]
+fn test_advance_rejects_verdict_when_file_changed_externally() {
+    let guard = TempDirGuard::new("flowrail_mcp_stale_verdict");
+    let (file_path, abs_path) = counter_fixture(&guard);
+    let mut engine = counter_engine(guard.path().to_path_buf(), &file_path, false);
+
+    let proposed = "export const count: number = 2;\n";
+    let edit_res = engine
+        .dispatch_tool(
+            "corridor_propose_edit",
+            &json!({
+                "gate_index": 0,
+                "new_file_content": proposed
+            }),
+        )
+        .unwrap();
+    assert!(edit_res.contains("diagnostics_clean\": true"));
+
+    // An external edit replaces the verified bytes: the stored clean verdict
+    // was computed for other bytes and must not carry the gate.
+    fs::write(&abs_path, "export const count: number = 3;\n").unwrap();
+    let adv = engine.dispatch_tool("corridor_advance_gate", &json!({}));
+    let err = adv.expect_err("Advance must reject a verdict recorded for different bytes");
+    assert!(
+        err.to_string().contains("STALE_VERDICT"),
+        "Expected STALE_VERDICT error, got: {}",
+        err
+    );
+
+    // Restoring the exact verified bytes makes the gate advancable again.
+    fs::write(&abs_path, proposed).unwrap();
+    let adv_res = engine
+        .dispatch_tool("corridor_advance_gate", &json!({}))
+        .unwrap();
+    assert!(adv_res.contains("Completed"));
 }

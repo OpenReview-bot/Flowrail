@@ -70,6 +70,53 @@ fn test_query_constraints_parsing() {
 }
 
 #[test]
+fn test_negative_dir_constraint_respects_boundaries() {
+    let q = QueryConstraints::parse("!tests/");
+    assert!(!q.matches_path("tests/unit/checkout.ts"));
+    assert!(!q.matches_path("src/tests/checkout.ts"));
+    assert!(q.matches_path("src/contests/checkout.ts"));
+    assert!(q.matches_path("src/latest/checkout.ts"));
+}
+
+#[test]
+fn test_recursive_glob_matches_nested_paths() {
+    let q = QueryConstraints::parse("src/**/*.ts");
+    assert!(q.matches_path("src/billing/checkout.ts"));
+    assert!(q.matches_path("src/a/b/c/deep.ts"));
+    assert!(q.matches_path("src/top.ts"));
+    assert!(!q.matches_path("lib/src/checkout.ts"));
+    assert!(!q.matches_path("src/billing/checkout.js"));
+    assert!(!q.matches_path("other/checkout.ts"));
+}
+
+#[test]
+fn test_negative_glob_excludes_matching_files() {
+    let q = QueryConstraints::parse("!*.test.ts");
+    assert!(!q.matches_path("src/billing/checkout.test.ts"));
+    assert!(q.matches_path("src/billing/checkout.ts"));
+
+    let q = QueryConstraints::parse("!**/*.spec.ts");
+    assert!(!q.matches_path("a.spec.ts"));
+    assert!(!q.matches_path("src/a.spec.ts"));
+    assert!(q.matches_path("src/a.ts"));
+}
+
+#[test]
+fn test_path_constraints_normalize_separators() {
+    let q = QueryConstraints::parse("!tests/ src/**/*.ts");
+    assert!(q.matches_path("src\\contests\\checkout.ts"));
+    assert!(!q.matches_path("src\\tests\\checkout.ts"));
+    assert!(q.matches_path("src\\billing\\checkout.ts"));
+}
+
+#[test]
+fn test_path_scope_respects_boundaries() {
+    let q = QueryConstraints::parse("billing/");
+    assert!(q.matches_path("src/billing/checkout.ts"));
+    assert!(!q.matches_path("src/billingham/checkout.ts"));
+}
+
+#[test]
 fn test_exact_and_substring_search() {
     let g = sample_graph();
     let engine = FuzzySearchEngine::new(&g, None, None);

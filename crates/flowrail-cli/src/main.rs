@@ -137,7 +137,14 @@ fn load_graph(workspace: &std::path::Path) -> Result<flowrail_core::graph::Codeb
     }
 
     // Fast local AST fallback
-    ScipGraphBuilder::build_from_directory(workspace)
+    let (graph, diagnostics) = ScipGraphBuilder::build_from_directory_with_diagnostics(workspace)?;
+    for diag in &diagnostics {
+        eprintln!(
+            "[flowrail] Incomplete index: {}: {}",
+            diag.file_path, diag.message
+        );
+    }
+    Ok(graph)
 }
 
 fn main() -> Result<()> {
