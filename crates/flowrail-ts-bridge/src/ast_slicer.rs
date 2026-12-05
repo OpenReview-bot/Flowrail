@@ -518,6 +518,7 @@ fn collect_default_export_contract(
                 kind: ContractKind::FunctionSignature,
                 normalized_signature: raw_slice.trim().to_string(),
                 signature_hash: blake3::hash(raw_slice.as_bytes()).to_hex().to_string(),
+                inferred_return_evidence: None,
             });
         }
     }
@@ -550,11 +551,17 @@ fn extract_default_function_contract(
         func.id.as_ref().map(|id| id.span),
     );
     let hash = blake3::hash(header.as_bytes()).to_hex().to_string();
+    let inferred_return_evidence = if func.return_type.is_none() {
+        Some(inferred_return_fingerprint(func, source_text))
+    } else {
+        None
+    };
     Some(ExportedSymbolContract {
         symbol_name: DEFAULT_EXPORT_NAME.to_string(),
         kind: ContractKind::FunctionSignature,
         normalized_signature: header,
         signature_hash: hash,
+        inferred_return_evidence,
     })
 }
 
@@ -574,6 +581,7 @@ fn extract_default_class_contract(
         kind: ContractKind::ClassPublicSurface,
         normalized_signature: class_surface,
         signature_hash: hash,
+        inferred_return_evidence: None,
     }
 }
 
@@ -592,6 +600,7 @@ fn extract_default_interface_contract(
         kind: ContractKind::Interface,
         normalized_signature: surface,
         signature_hash: hash,
+        inferred_return_evidence: None,
     }
 }
 
@@ -607,6 +616,7 @@ fn extract_interface_contract(
         kind: ContractKind::Interface,
         normalized_signature: raw_slice.to_string(),
         signature_hash: hash,
+        inferred_return_evidence: None,
     }
 }
 
@@ -622,6 +632,7 @@ fn extract_type_alias_contract(
         kind: ContractKind::TypeAlias,
         normalized_signature: raw_slice.to_string(),
         signature_hash: hash,
+        inferred_return_evidence: None,
     }
 }
 
@@ -637,12 +648,104 @@ fn extract_function_contract(
         .map_or(func.span.end as usize, |b| b.span.start as usize);
     let header_slice = &source_text[func.span.start as usize..body_start];
     let hash = blake3::hash(header_slice.as_bytes()).to_hex().to_string();
+    // Without a return annotation the type is inferred from the body, so the contract carries a fingerprint of the return evidence instead of pretending the header is complete.
+    let inferred_return_evidence = if func.return_type.is_none() {
+        Some(inferred_return_fingerprint(func, source_text))
+    } else {
+        None
+    };
     Some(ExportedSymbolContract {
         symbol_name: name,
         kind: ContractKind::FunctionSignature,
         normalized_signature: header_slice.to_string(),
         signature_hash: hash,
+        inferred_return_evidence,
     })
+}
+
+/// BLAKE3 fingerprint over the normalized source of every return expression in the
+/// function's own body. Returns of nested functions belong to those functions and
+/// are excluded, so unrelated internal edits keep the fingerprint stable.
+fn inferred_return_fingerprint(func: &oxc_ast::ast::Function, source_text: &str) -> String {
+    let mut returns = Vec::new();
+    if let Some(body) = &func.body {
+        for stmt in &body.statements {
+            collect_return_expressions(stmt, source_text, &mut returns);
+        }
+    }
+    let canonical = returns
+        .iter()
+        .map(|expr| ContractHasher::normalize_signature_tokens(expr))
+        .collect::<Vec<_>>()
+        .join(";");
+    blake3::hash(canonical.as_bytes()).to_hex().to_string()
+}
+
+fn collect_return_expressions(stmt: &Statement, source_text: &str, returns: &mut Vec<String>) {
+    match stmt {
+        Statement::ReturnStatement(ret) => {
+            let expr = ret.argument.as_ref().map_or_else(String::new, |arg| {
+                let span = arg.span();
+                source_text[span.start as usize..span.end as usize].to_string()
+            });
+            returns.push(expr);
+        }
+        Statement::BlockStatement(block) => {
+            for inner in &block.body {
+                collect_return_expressions(inner, source_text, returns);
+            }
+        }
+        Statement::IfStatement(if_stmt) => {
+            collect_return_expressions(&if_stmt.consequent, source_text, returns);
+            if let Some(alternate) = &if_stmt.alternate {
+                collect_return_expressions(alternate, source_text, returns);
+            }
+        }
+        Statement::ForStatement(for_stmt) => {
+            collect_return_expressions(&for_stmt.body, source_text, returns);
+        }
+        Statement::ForInStatement(for_in) => {
+            collect_return_expressions(&for_in.body, source_text, returns);
+        }
+        Statement::ForOfStatement(for_of) => {
+            collect_return_expressions(&for_of.body, source_text, returns);
+        }
+        Statement::WhileStatement(while_stmt) => {
+            collect_return_expressions(&while_stmt.body, source_text, returns);
+        }
+        Statement::DoWhileStatement(do_while) => {
+            collect_return_expressions(&do_while.body, source_text, returns);
+        }
+        Statement::LabeledStatement(labeled) => {
+            collect_return_expressions(&labeled.body, source_text, returns);
+        }
+        Statement::WithStatement(with_stmt) => {
+            collect_return_expressions(&with_stmt.body, source_text, returns);
+        }
+        Statement::SwitchStatement(switch) => {
+            for case in &switch.cases {
+                for inner in &case.consequent {
+                    collect_return_expressions(inner, source_text, returns);
+                }
+            }
+        }
+        Statement::TryStatement(try_stmt) => {
+            for inner in &try_stmt.block.body {
+                collect_return_expressions(inner, source_text, returns);
+            }
+            if let Some(handler) = &try_stmt.handler {
+                for inner in &handler.body.body {
+                    collect_return_expressions(inner, source_text, returns);
+                }
+            }
+            if let Some(finalizer) = &try_stmt.finalizer {
+                for inner in &finalizer.body {
+                    collect_return_expressions(inner, source_text, returns);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_variable_contracts(
@@ -662,6 +765,7 @@ fn extract_variable_contracts(
             kind: ContractKind::FunctionSignature,
             normalized_signature: raw_slice.to_string(),
             signature_hash: hash,
+            inferred_return_evidence: None,
         });
     }
 }
@@ -681,6 +785,7 @@ fn extract_class_contract(
         kind: ContractKind::ClassPublicSurface,
         normalized_signature: class_surface,
         signature_hash: hash,
+        inferred_return_evidence: None,
     })
 }
 
