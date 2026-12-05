@@ -5,7 +5,7 @@ use flowrail_core::slicer::{
 };
 use flowrail_core::state::{CorridorSession, SessionPhase};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 struct TempDirGuard(PathBuf);
 
@@ -36,7 +36,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn single_gate_session(temp_dir: &PathBuf, file_path: &str) -> CorridorSession {
+fn single_gate_session(temp_dir: &Path, file_path: &str) -> CorridorSession {
     let node = SemanticNode {
         symbol_id: format!("{}#Thing", file_path),
         display_name: "Thing".to_string(),
@@ -64,7 +64,7 @@ fn single_gate_session(temp_dir: &PathBuf, file_path: &str) -> CorridorSession {
         gates: vec![gate],
         pruned_nodes: Vec::new(),
     };
-    CorridorSession::new(plan, temp_dir.clone())
+    CorridorSession::new(plan, temp_dir.to_path_buf())
 }
 
 #[test]
