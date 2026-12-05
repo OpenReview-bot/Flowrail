@@ -545,3 +545,284 @@ fn test_package_prefix_longest_match_priority() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_tsconfig_extends_inherits_base_config_options() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_inherit_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
+
+    // Paths and baseUrl live only in the base config; the root config extends it
+    // and declares no compilerOptions of its own.
+    let base_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.base.json"), base_content).unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.json"),
+        r#"{ "extends": "./tsconfig.base.json" }"#,
+    )
+    .unwrap();
+    fs::write(tmp_dir.join("src/lib/util.ts"), "export const util = 1;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let resolved = resolver
+        .resolve_module(&tmp_dir, Path::new("src/app.ts"), "@/lib/util")
+        .expect("Should resolve alias inherited from extended base config");
+    assert_eq!(resolved, Path::new("src/lib/util.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_tsconfig_extends_origin_is_declaring_config_dir() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_origin_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("configs/lib")).unwrap();
+    fs::create_dir_all(tmp_dir.join("src")).unwrap();
+
+    // Base config lives in configs/: its baseUrl "." and paths targets are
+    // relative to configs/, not to the workspace root (tsc origin semantics).
+    let base_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@lib/*": ["lib/*"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("configs/tsconfig.base.json"), base_content).unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.json"),
+        r#"{ "extends": "./configs/tsconfig.base.json" }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("configs/lib/thing.ts"),
+        "export const thing = 1;",
+    )
+    .unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let resolved = resolver
+        .resolve_module(&tmp_dir, Path::new("src/app.ts"), "@lib/thing")
+        .expect("Should resolve alias relative to the base config's directory");
+    assert_eq!(resolved, Path::new("configs/lib/thing.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_tsconfig_extends_child_paths_override_base() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_override_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("configs/shared")).unwrap();
+    fs::create_dir_all(tmp_dir.join("configs/lib")).unwrap();
+    fs::create_dir_all(tmp_dir.join("src/shared")).unwrap();
+
+    let base_content = r#"{
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@shared/*": ["shared/*"],
+                "@lib/*": ["lib/*"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("configs/tsconfig.base.json"), base_content).unwrap();
+    fs::write(
+        tmp_dir.join("configs/shared/from-base.ts"),
+        "export const b = 1;",
+    )
+    .unwrap();
+    fs::write(tmp_dir.join("configs/lib/thing.ts"), "export const t = 1;").unwrap();
+    fs::write(
+        tmp_dir.join("src/shared/from-child.ts"),
+        "export const c = 1;",
+    )
+    .unwrap();
+
+    // Child overrides baseUrl and replaces paths wholesale (tsc semantics:
+    // a child "paths" option supersedes the base's entire paths map).
+    let root_content = r#"{
+        "extends": "./configs/tsconfig.base.json",
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@shared/*": ["src/shared/*"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), root_content).unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let resolved = resolver
+        .resolve_module(&tmp_dir, Path::new("src/app.ts"), "@shared/from-child")
+        .expect("Should resolve alias through the child's overriding paths");
+    assert_eq!(resolved, Path::new("src/shared/from-child.ts"));
+
+    // The base's @lib/* pattern is gone once the child declares its own paths.
+    assert!(
+        resolver
+            .resolve_module(&tmp_dir, Path::new("src/app.ts"), "@lib/thing")
+            .is_none(),
+        "Child paths must replace the base config's paths wholesale"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_tsconfig_extends_chain_inherits_base_url() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_chain_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
+
+    // root -> mid -> base; only the base declares a baseUrl and no config
+    // declares paths, so bare specifiers fall back to the inherited baseUrl.
+    fs::write(
+        tmp_dir.join("tsconfig.base.json"),
+        r#"{ "compilerOptions": { "baseUrl": "src" } }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.mid.json"),
+        r#"{ "extends": "./tsconfig.base.json" }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.json"),
+        r#"{ "extends": "./tsconfig.mid.json" }"#,
+    )
+    .unwrap();
+    fs::write(tmp_dir.join("src/lib/util.ts"), "export const util = 1;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let resolved = resolver
+        .resolve_module(&tmp_dir, Path::new("src/app.ts"), "lib/util")
+        .expect("Should resolve bare specifier against baseUrl inherited through the chain");
+    assert_eq!(resolved, Path::new("src/lib/util.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_tsconfig_extends_array_later_entry_overrides_earlier() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_array_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src/a")).unwrap();
+    fs::create_dir_all(tmp_dir.join("src/b")).unwrap();
+
+    fs::write(
+        tmp_dir.join("tsconfig.a.json"),
+        r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@x/*": ["src/a/*"] } } }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.b.json"),
+        r#"{ "compilerOptions": { "paths": { "@x/*": ["src/b/*"] } } }"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("tsconfig.json"),
+        r#"{ "extends": ["./tsconfig.a.json", "./tsconfig.b.json"] }"#,
+    )
+    .unwrap();
+    fs::write(tmp_dir.join("src/a/thing.ts"), "export const a = 1;").unwrap();
+    fs::write(tmp_dir.join("src/b/thing.ts"), "export const b = 1;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let resolved = resolver
+        .resolve_module(&tmp_dir, Path::new("src/app.ts"), "@x/thing")
+        .expect("Should resolve alias from the extends array");
+    assert_eq!(resolved, Path::new("src/b/thing.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_tsconfig_extends_cycle_keeps_own_options() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_cycle_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
+
+    // Mutual extends cycle: loading must terminate with a diagnostic instead
+    // of recursing forever, and the root config's own options still apply.
+    fs::write(
+        tmp_dir.join("tsconfig.base.json"),
+        r#"{ "extends": "./tsconfig.json" }"#,
+    )
+    .unwrap();
+    let root_content = r#"{
+        "extends": "./tsconfig.base.json",
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), root_content).unwrap();
+    fs::write(tmp_dir.join("src/lib/util.ts"), "export const util = 1;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let resolved = resolver
+        .resolve_module(&tmp_dir, Path::new("src/app.ts"), "@/lib/util")
+        .expect("Should still resolve with the root config's own paths despite the cycle");
+    assert_eq!(resolved, Path::new("src/lib/util.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_tsconfig_extends_missing_target_keeps_own_options() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flowrail_test_extends_missing_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("src/lib")).unwrap();
+
+    let root_content = r#"{
+        "extends": "./does-not-exist.json",
+        "compilerOptions": {
+            "baseUrl": ".",
+            "paths": {
+                "@/*": ["src/*"]
+            }
+        }
+    }"#;
+    fs::write(tmp_dir.join("tsconfig.json"), root_content).unwrap();
+    fs::write(tmp_dir.join("src/lib/util.ts"), "export const util = 1;").unwrap();
+
+    let resolver = TsConfigResolver::load_from_workspace(&tmp_dir).expect("Should load tsconfig");
+    let resolved = resolver
+        .resolve_module(&tmp_dir, Path::new("src/app.ts"), "@/lib/util")
+        .expect("Should still resolve with own paths when the extends target is missing");
+    assert_eq!(resolved, Path::new("src/lib/util.ts"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
