@@ -8,6 +8,7 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -16,6 +17,8 @@ pub struct ExtractedTsSymbol {
     pub byte_range: (usize, usize),
     pub line_range: (usize, usize),
     pub is_exported: bool,
+    // Static and instance methods can share a name, so identity needs the dispatch kind.
+    pub is_static: bool,
     pub is_contract: bool,
     pub mutates_state: bool,
     pub signature_hash: String,
@@ -50,6 +53,14 @@ pub struct ImportReferenceSite {
     pub member_name: Option<String>,
 }
 
+/// Result of analyzing one source file: the extracted symbols plus any parser
+/// diagnostics, so a recoverable partial parse is distinguishable from a clean one.
+#[derive(Debug, Clone, Default)]
+pub struct FileAnalysis {
+    pub symbols: Vec<ExtractedTsSymbol>,
+    pub parse_errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferenceUse {
     Call,
@@ -71,6 +82,12 @@ impl TsAstSlicer {
     /// Parses a TypeScript file using oxc and extracts all top-level exported/internal declarations
     /// along with their exact byte ranges and contract hashes.
     pub fn analyze_file(file_path: &Path, source_text: &str) -> Result<Vec<ExtractedTsSymbol>> {
+        Ok(Self::analyze_file_detailed(file_path, source_text)?.symbols)
+    }
+
+    /// Like `analyze_file`, but also returns the parser diagnostics: a malformed file
+    /// yields its recoverable symbols alongside the errors instead of looking complete.
+    pub fn analyze_file_detailed(file_path: &Path, source_text: &str) -> Result<FileAnalysis> {
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(file_path)
             .unwrap_or_default()
@@ -107,7 +124,10 @@ impl TsAstSlicer {
             }
         }
 
-        Ok(symbols)
+        Ok(FileAnalysis {
+            symbols,
+            parse_errors: ret.errors.iter().map(|e| e.to_string()).collect(),
+        })
     }
 
     /// Extracts all exported contracts from a TypeScript file for before/after mutation comparison.
@@ -129,9 +149,22 @@ impl TsAstSlicer {
             ));
         }
 
+        // Names with body-less overload declarations expose only those
+        // declarations; their implementation signature is not callable.
+        let mut overloaded: HashSet<&str> = HashSet::new();
+        for stmt in &ret.program.body {
+            if let Statement::ExportNamedDeclaration(export_decl) = stmt
+                && let Some(Declaration::FunctionDeclaration(func)) = &export_decl.declaration
+                && func.body.is_none()
+                && let Some(id) = &func.id
+            {
+                overloaded.insert(id.name.as_str());
+            }
+        }
+
         let mut contracts = Vec::new();
         for stmt in &ret.program.body {
-            collect_statement_contracts(stmt, source_text, &mut contracts);
+            collect_statement_contracts(stmt, source_text, &mut contracts, &overloaded);
         }
 
         Ok(contracts)
@@ -402,6 +435,7 @@ impl TsAstSlicer {
                 byte_range: (start, end),
                 line_range,
                 is_exported,
+                is_static: false,
                 is_contract: true,
                 mutates_state: false,
                 signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -411,6 +445,7 @@ impl TsAstSlicer {
                 byte_range: (start, end),
                 line_range,
                 is_exported,
+                is_static: false,
                 is_contract: true,
                 mutates_state: false,
                 signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -424,6 +459,7 @@ impl TsAstSlicer {
                     byte_range: (start, end),
                     line_range,
                     is_exported,
+                    is_static: false,
                     is_contract: false,
                     mutates_state,
                     signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -439,6 +475,7 @@ impl TsAstSlicer {
                     byte_range: (start, end),
                     line_range,
                     is_exported,
+                    is_static: false,
                     is_contract: false,
                     mutates_state,
                     signature_hash: blake3::hash(slice.as_bytes()).to_hex().to_string(),
@@ -460,6 +497,7 @@ impl TsAstSlicer {
                             byte_range: (m_start, m_end),
                             line_range: m_line_range,
                             is_exported,
+                            is_static: method.r#static,
                             is_contract: false,
                             mutates_state: Self::slice_mutates_state(m_slice),
                             signature_hash: blake3::hash(m_slice.as_bytes()).to_hex().to_string(),
@@ -483,6 +521,7 @@ impl TsAstSlicer {
                     let d_slice = &source_text[d_start..d_end.min(source_text.len())];
                     Some(ExtractedTsSymbol {
                         name: ident.name.to_string(),
+                        is_static: false,
                         byte_range: (d_start, d_end),
                         line_range: (
                             Self::byte_to_line(line_starts, d_start),
@@ -530,6 +569,7 @@ fn collect_statement_contracts(
     stmt: &Statement,
     source_text: &str,
     contracts: &mut Vec<ExportedSymbolContract>,
+    overloaded: &HashSet<&str>,
 ) {
     match stmt {
         Statement::ExportNamedDeclaration(export_decl) => {
@@ -544,7 +584,14 @@ fn collect_statement_contracts(
                     contracts.push(extract_type_alias_contract(alias, source_text));
                 }
                 Declaration::FunctionDeclaration(func) => {
-                    contracts.extend(extract_function_contract(func, source_text));
+                    let is_overload_impl = func.body.is_some()
+                        && func
+                            .id
+                            .as_ref()
+                            .is_some_and(|id| overloaded.contains(id.name.as_str()));
+                    if !is_overload_impl {
+                        contracts.extend(extract_function_contract(func, source_text));
+                    }
                 }
                 Declaration::ClassDeclaration(cls) => {
                     contracts.extend(extract_class_contract(cls, source_text));

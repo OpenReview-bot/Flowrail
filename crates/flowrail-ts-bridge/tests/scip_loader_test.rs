@@ -5,38 +5,6 @@ use flowrail_ts_bridge::scip_loader::ScipGraphBuilder;
 use std::fs;
 use std::path::PathBuf;
 
-fn edges_between(
-    graph: &CodebaseGraph,
-    from: &str,
-    to: &str,
-) -> Vec<(EdgeKind, EdgeConfidence, usize)> {
-    let from_idx = graph
-        .get_node_index(from)
-        .unwrap_or_else(|| panic!("missing node {from}"));
-    let to_idx = graph
-        .get_node_index(to)
-        .unwrap_or_else(|| panic!("missing node {to}"));
-    graph
-        .graph
-        .raw_edges()
-        .iter()
-        .filter(|e| e.source() == from_idx && e.target() == to_idx)
-        .map(|e| (e.weight.kind, e.weight.confidence, e.weight.call_site_line))
-        .collect()
-}
-
-fn write_fixture(tag: &str, files: &[(&str, &str)]) -> PathBuf {
-    let temp_dir =
-        std::env::temp_dir().join(format!("flowrail_ref_test_{}_{}", std::process::id(), tag));
-    let _ = fs::remove_dir_all(&temp_dir);
-    for (rel, code) in files {
-        let path = temp_dir.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, code).unwrap();
-    }
-    temp_dir
-}
-
 fn edge_between(graph: &CodebaseGraph, from: &str, to: &str) -> Option<(EdgeKind, usize)> {
     let from_idx = graph.get_node_index(from)?;
     let to_idx = graph.get_node_index(to)?;
@@ -210,123 +178,70 @@ export function calculateC(): number { return 30; }
 }
 
 #[test]
-fn test_ast_fallback_no_edge_for_unused_import() {
-    let temp_dir = write_fixture(
-        "unused",
-        &[
-            ("src/a.ts", "export function foo(): number { return 42; }\n"),
-            (
-                "src/b.ts",
-                "import { foo } from \"./a\";\n\nexport function bar(): number { return 0; }\n",
-            ),
-        ],
-    );
+fn test_build_from_directory_distinguishes_static_and_instance_methods() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "flowrail_static_method_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
 
-    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    let code = "export class C {\n    static run(): number { return 1; }\n    run(): string { return \"x\"; }\n}\n";
+    fs::write(temp_dir.join("src/c.ts"), code).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    let instance = graph.get_node_by_symbol("src/c.ts#C.run");
+    let static_method = graph.get_node_by_symbol("src/c.ts#C#static.run");
     assert!(
-        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
-        "an import that is never referenced must not create an edge"
+        instance.is_some(),
+        "instance method C.run must exist as its own node"
     );
+    assert!(
+        static_method.is_some(),
+        "static method C.run must exist as its own node"
+    );
+    assert_eq!(instance.unwrap().line_range, (3, 3));
+    assert_eq!(static_method.unwrap().line_range, (2, 2));
+    assert_eq!(graph.node_count(), 3, "class plus both methods");
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
-fn test_ast_fallback_no_edge_for_string_or_comment_mention() {
-    let temp_dir = write_fixture(
-        "textual",
-        &[
-            ("src/a.ts", "export function foo(): number { return 42; }\n"),
-            (
-                "src/b.ts",
-                "import { foo } from \"./a\";\n\nexport function bar(): string {\n    // foo does the real work elsewhere\n    return \"foo\";\n}\n",
-            ),
-        ],
-    );
-
-    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
-    assert!(
-        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
-        "mentions inside comments and string literals must not create an edge"
-    );
-
+fn test_fallback_edges_resolve_static_and_instance_calls_to_correct_member() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_static_edge_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
-}
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
 
-#[test]
-fn test_ast_fallback_no_edge_for_shadowed_import_name() {
-    let temp_dir = write_fixture(
-        "shadowed",
-        &[
-            ("src/a.ts", "export function foo(): number { return 42; }\n"),
-            (
-                "src/b.ts",
-                "import { foo } from \"./a\";\n\nexport function bar(): number {\n    const foo = 7;\n    return foo;\n}\n",
-            ),
-        ],
-    );
+    let class_code = "export class C {\n    static run(): number { return 1; }\n    run(): string { return \"x\"; }\n}\n";
+    fs::write(temp_dir.join("src/c.ts"), class_code).unwrap();
 
-    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
-    assert!(
-        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
-        "references to a shadowing local binding must not create an edge to the import"
-    );
+    let main_code = "export function callStatic(): number { return C.run(); }\nexport function callInstance(): string { const c = new C(); return c.run(); }\n";
+    fs::write(temp_dir.join("src/main.ts"), main_code).unwrap();
 
-    let _ = fs::remove_dir_all(&temp_dir);
-}
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
 
-#[test]
-fn test_ast_fallback_genuine_call_edge_uses_call_site() {
-    let temp_dir = write_fixture(
-        "realcall",
-        &[
-            ("src/a.ts", "export function foo(): number { return 42; }\n"),
-            (
-                "src/b.ts",
-                "import { foo } from \"./a\";\n\nexport function bar(): number {\n    const x = 1;\n    return foo() + x;\n}\n",
-            ),
-        ],
-    );
+    let static_idx = graph
+        .get_node_index("src/c.ts#C#static.run")
+        .expect("static method node must exist");
+    let instance_idx = graph
+        .get_node_index("src/c.ts#C.run")
+        .expect("instance method node must exist");
 
-    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
-    let edges = edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo");
     assert_eq!(
-        edges.len(),
+        graph.in_degree(static_idx),
         1,
-        "a genuine call must create exactly one edge"
+        "C.run() must resolve to the static member only"
     );
-    assert_eq!(edges[0].0, EdgeKind::Calls);
-    assert_eq!(edges[0].1, EdgeConfidence::Extracted);
     assert_eq!(
-        edges[0].2, 5,
-        "call site must be the line of the actual call"
+        graph.in_degree(instance_idx),
+        1,
+        "c.run() must resolve to the instance member only"
     );
-
-    let _ = fs::remove_dir_all(&temp_dir);
-}
-
-#[test]
-fn test_ast_fallback_type_only_use_is_type_reference() {
-    let temp_dir = write_fixture(
-        "typeuse",
-        &[
-            (
-                "src/widget.types.ts",
-                "export interface WidgetConfig {\n    size: number;\n}\n",
-            ),
-            (
-                "src/b.ts",
-                "import { WidgetConfig } from \"./widget.types\";\n\nexport function bar(cfg: WidgetConfig): number {\n    return cfg.size;\n}\n",
-            ),
-        ],
-    );
-
-    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
-    let edges = edges_between(&graph, "src/b.ts#bar", "src/widget.types.ts#WidgetConfig");
-    assert_eq!(edges.len(), 1, "a type annotation use must create one edge");
-    assert_eq!(edges[0].0, EdgeKind::ReferencesType);
-    assert_eq!(edges[0].1, EdgeConfidence::Extracted);
-    assert_eq!(edges[0].2, 3, "call site must be the line of the type use");
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -555,6 +470,201 @@ fn test_same_name_interface_and_value_preserves_contract_role() {
         flowrail_core::graph::NodeRole::ContractDefinition,
         "Incremental update must also preserve ContractDefinition for same-named type/value"
     );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_static_marker_does_not_collide_and_excludes_other_class_static_calls() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_static_collision_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    fs::write(
+        temp_dir.join("src/c.ts"),
+        r#"export class C {
+    static run(): number { return 1; }
+    "static.run"(): string { return "literal"; }
+    run(): boolean { return true; }
+}
+export class D {
+    static run(): number { return 2; }
+}
+export function caller(): number {
+    return D.run();
+}
+"#,
+    )
+    .unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    assert!(graph.get_node_by_symbol("src/c.ts#C#static.run").is_some());
+    assert!(graph.get_node_by_symbol("src/c.ts#C.static.run").is_some());
+    assert!(graph.get_node_by_symbol("src/c.ts#C.run").is_some());
+
+    let caller_idx = graph.get_node_index("src/c.ts#caller").unwrap();
+    let instance_idx = graph.get_node_index("src/c.ts#C.run").unwrap();
+    assert!(
+        graph.graph.find_edge(caller_idx, instance_idx).is_none(),
+        "D.run() must not create a dependency edge to C's instance method C.run"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+fn edges_between(
+    graph: &CodebaseGraph,
+    from: &str,
+    to: &str,
+) -> Vec<(EdgeKind, EdgeConfidence, usize)> {
+    let from_idx = graph
+        .get_node_index(from)
+        .unwrap_or_else(|| panic!("missing node {from}"));
+    let to_idx = graph
+        .get_node_index(to)
+        .unwrap_or_else(|| panic!("missing node {to}"));
+    graph
+        .graph
+        .raw_edges()
+        .iter()
+        .filter(|e| e.source() == from_idx && e.target() == to_idx)
+        .map(|e| (e.weight.kind, e.weight.confidence, e.weight.call_site_line))
+        .collect()
+}
+
+fn write_fixture(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_ref_test_{}_{}", std::process::id(), tag));
+    let _ = fs::remove_dir_all(&temp_dir);
+    for (rel, code) in files {
+        let path = temp_dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, code).unwrap();
+    }
+    temp_dir
+}
+
+#[test]
+fn test_ast_fallback_no_edge_for_unused_import() {
+    let temp_dir = write_fixture(
+        "unused",
+        &[
+            ("src/a.ts", "export function foo(): number { return 42; }\n"),
+            (
+                "src/b.ts",
+                "import { foo } from \"./a\";\n\nexport function bar(): number { return 0; }\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    assert!(
+        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
+        "an import that is never referenced must not create an edge"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ast_fallback_no_edge_for_string_or_comment_mention() {
+    let temp_dir = write_fixture(
+        "textual",
+        &[
+            ("src/a.ts", "export function foo(): number { return 42; }\n"),
+            (
+                "src/b.ts",
+                "import { foo } from \"./a\";\n\nexport function bar(): string {\n    // foo does the real work elsewhere\n    return \"foo\";\n}\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    assert!(
+        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
+        "mentions inside comments and string literals must not create an edge"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ast_fallback_no_edge_for_shadowed_import_name() {
+    let temp_dir = write_fixture(
+        "shadowed",
+        &[
+            ("src/a.ts", "export function foo(): number { return 42; }\n"),
+            (
+                "src/b.ts",
+                "import { foo } from \"./a\";\n\nexport function bar(): number {\n    const foo = 7;\n    return foo;\n}\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    assert!(
+        edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo").is_empty(),
+        "references to a shadowing local binding must not create an edge to the import"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ast_fallback_genuine_call_edge_uses_call_site() {
+    let temp_dir = write_fixture(
+        "realcall",
+        &[
+            ("src/a.ts", "export function foo(): number { return 42; }\n"),
+            (
+                "src/b.ts",
+                "import { foo } from \"./a\";\n\nexport function bar(): number {\n    const x = 1;\n    return foo() + x;\n}\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    let edges = edges_between(&graph, "src/b.ts#bar", "src/a.ts#foo");
+    assert_eq!(
+        edges.len(),
+        1,
+        "a genuine call must create exactly one edge"
+    );
+    assert_eq!(edges[0].0, EdgeKind::Calls);
+    assert_eq!(edges[0].1, EdgeConfidence::Extracted);
+    assert_eq!(
+        edges[0].2, 5,
+        "call site must be the line of the actual call"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ast_fallback_type_only_use_is_type_reference() {
+    let temp_dir = write_fixture(
+        "typeuse",
+        &[
+            (
+                "src/widget.types.ts",
+                "export interface WidgetConfig {\n    size: number;\n}\n",
+            ),
+            (
+                "src/b.ts",
+                "import { WidgetConfig } from \"./widget.types\";\n\nexport function bar(cfg: WidgetConfig): number {\n    return cfg.size;\n}\n",
+            ),
+        ],
+    );
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir).unwrap();
+    let edges = edges_between(&graph, "src/b.ts#bar", "src/widget.types.ts#WidgetConfig");
+    assert_eq!(edges.len(), 1, "a type annotation use must create one edge");
+    assert_eq!(edges[0].0, EdgeKind::ReferencesType);
+    assert_eq!(edges[0].1, EdgeConfidence::Extracted);
+    assert_eq!(edges[0].2, 3, "call site must be the line of the type use");
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

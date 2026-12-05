@@ -658,3 +658,92 @@ fn test_annotated_return_body_change_stays_cosmetic() {
     );
     assert!(!diff.is_breaking);
 }
+
+#[test]
+fn test_ast_slicer_distinguishes_static_and_instance_methods() {
+    let source = "export class C {\n    static run(): number { return 1; }\n    run(): string { return \"x\"; }\n}\n";
+    let symbols = flowrail_ts_bridge::ast_slicer::TsAstSlicer::analyze_file(
+        std::path::Path::new("src/c.ts"),
+        source,
+    )
+    .expect("analyze_file should succeed");
+
+    let methods: Vec<_> = symbols.iter().filter(|s| s.name == "C.run").collect();
+    assert_eq!(methods.len(), 2, "both same-name methods must be extracted");
+    let static_method = methods
+        .iter()
+        .find(|s| s.is_static)
+        .expect("one method must be marked static");
+    let instance_method = methods
+        .iter()
+        .find(|s| !s.is_static)
+        .expect("one method must be marked instance");
+    assert_eq!(static_method.line_range, (2, 2));
+    assert_eq!(instance_method.line_range, (3, 3));
+    assert_ne!(static_method.byte_range, instance_method.byte_range);
+}
+
+#[test]
+fn test_extract_exported_contracts_retains_overload_set() {
+    let ts_before = r#"
+export function load(value: string): string;
+export function load(value: number): string;
+export function load(value: unknown): string {
+    return String(value);
+}
+"#;
+    let ts_after_removed = r#"
+export function load(value: number): string;
+export function load(value: unknown): string {
+    return String(value);
+}
+"#;
+
+    let path = Path::new("test.ts");
+    let contracts =
+        TsAstSlicer::extract_exported_contracts(path, ts_before).expect("Should extract contracts");
+    let load_contracts: Vec<_> = contracts
+        .iter()
+        .filter(|c| c.symbol_name == "load")
+        .collect();
+    assert_eq!(
+        load_contracts.len(),
+        2,
+        "Both public overloads must be retained, got: {:?}",
+        load_contracts
+            .iter()
+            .map(|c| &c.normalized_signature)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        load_contracts
+            .iter()
+            .any(|c| c.normalized_signature.contains("value: string")),
+        "String overload must be present"
+    );
+    assert!(
+        load_contracts
+            .iter()
+            .any(|c| c.normalized_signature.contains("value: number")),
+        "Number overload must be present"
+    );
+    assert!(
+        load_contracts
+            .iter()
+            .all(|c| !c.normalized_signature.contains("unknown")),
+        "The implementation signature is not externally visible and must not be a contract"
+    );
+
+    let contracts_after =
+        TsAstSlicer::extract_exported_contracts(path, ts_after_removed).expect("Should extract");
+    let diff = flowrail_core::contract::ContractHasher::diff_surfaces(&contracts, &contracts_after);
+    assert!(
+        diff.is_breaking,
+        "Removing the string overload must be classified breaking, got: {:?}",
+        diff
+    );
+    assert_eq!(
+        diff.delta_kind,
+        flowrail_core::contract::ContractDeltaKind::Breaking
+    );
+}
