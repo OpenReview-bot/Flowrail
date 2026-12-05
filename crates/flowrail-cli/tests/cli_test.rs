@@ -153,6 +153,93 @@ fn test_cli_init() {
     assert!(temp_dir.join("mcp_config.json").exists());
 }
 
+// Minimal TOML basic-string array parser: just enough to verify the
+// generated Codex config round-trips its `args` values exactly.
+fn parse_toml_args(config: &str) -> Vec<String> {
+    let start = config.find("args = [").expect("args array present") + "args = [".len();
+    let mut chars = config[start..].chars().peekable();
+    let mut values = Vec::new();
+    loop {
+        match chars.next() {
+            Some(']') | None => break,
+            Some('"') => {
+                let mut value = String::new();
+                loop {
+                    match chars.next().expect("unterminated TOML string") {
+                        '"' => break,
+                        '\\' => match chars.next().expect("unterminated escape") {
+                            'b' => value.push('\u{8}'),
+                            't' => value.push('\t'),
+                            'n' => value.push('\n'),
+                            'f' => value.push('\u{c}'),
+                            'r' => value.push('\r'),
+                            '"' => value.push('"'),
+                            '\\' => value.push('\\'),
+                            kind @ ('u' | 'U') => {
+                                let digits = if kind == 'u' { 4 } else { 8 };
+                                let hex: String = chars.by_ref().take(digits).collect();
+                                let code = u32::from_str_radix(&hex, 16)
+                                    .unwrap_or_else(|_| panic!("invalid hex escape: {hex}"));
+                                value.push(
+                                    char::from_u32(code)
+                                        .unwrap_or_else(|| panic!("invalid code point: {code}")),
+                                );
+                            }
+                            other => panic!("invalid TOML escape: \\{other}"),
+                        },
+                        c => value.push(c),
+                    }
+                }
+                values.push(value);
+            }
+            Some(c) if c == ',' || c.is_whitespace() => {}
+            Some(other) => panic!("unexpected character in args array: {other}"),
+        }
+    }
+    values
+}
+
+#[test]
+fn test_cli_init_codex_config_round_trips_workspace_path() {
+    for name in [
+        "plain-workspace",
+        "quo\"ted",
+        "back\\slash",
+        "C:\\Users\\test",
+        "ünïcode مساحة",
+    ] {
+        let guard = TempDirGuard::new("flowrail_codex_escape");
+        let ws = guard.path().join(name);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_flowrail"))
+            .arg("--workspace")
+            .arg(&ws)
+            .arg("init")
+            .arg("--target")
+            .arg("codex")
+            .arg("--force")
+            .output()
+            .expect("flowrail init should run");
+        assert!(
+            output.status.success(),
+            "init failed for workspace name {name:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let config = std::fs::read_to_string(ws.join(".codex/config.toml")).unwrap();
+        let expected = std::fs::canonicalize(&ws)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            parse_toml_args(&config),
+            vec!["--workspace".to_string(), expected, "mcp".to_string()],
+            "workspace path did not round-trip for dir name {name:?}"
+        );
+    }
+}
+
 #[test]
 fn test_cli_artifact_lifecycle() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

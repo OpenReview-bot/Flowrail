@@ -21,6 +21,7 @@ impl QueryConstraints {
         let mut path_scope = None;
 
         for part in trimmed.split_whitespace() {
+            let part = part.replace('\\', "/");
             if let Some(stripped) = part.strip_prefix('!') {
                 negative_globs.push(stripped.trim_matches('/').to_lowercase());
             } else if part.contains('*') {
@@ -42,30 +43,32 @@ impl QueryConstraints {
     }
 
     pub fn matches_path(&self, file_path: &str) -> bool {
-        let lower = file_path.to_lowercase();
+        let lower = file_path.replace('\\', "/").to_lowercase();
+        let components: Vec<&str> = lower.split('/').filter(|c| !c.is_empty()).collect();
 
-        // Check negative globs
+        // Negative constraints match directory components or globs, never raw substrings.
         for neg in &self.negative_globs {
-            let clean_neg = neg.replace("**", "");
-            if lower.contains(&clean_neg) {
+            if Self::matches_negative(neg, &lower, &components) {
                 return false;
             }
         }
 
-        // Check path scope
-        if let Some(scope) = &self.path_scope
-            && !lower.contains(scope)
-        {
-            return false;
+        if let Some(scope) = &self.path_scope {
+            let needle: Vec<&str> = scope.split('/').filter(|c| !c.is_empty()).collect();
+            if !Self::contains_components(&components, &needle) {
+                return false;
+            }
         }
 
-        // Check positive globs (e.g. *.ts)
         if !self.positive_globs.is_empty() {
             let matched_any = self.positive_globs.iter().any(|glob| {
-                if let Some(ext) = glob.strip_prefix("*.") {
-                    lower.ends_with(&format!(".{}", ext))
+                if glob.contains('/') {
+                    Self::glob_match(glob, &lower)
                 } else {
-                    lower.contains(&glob.replace('*', ""))
+                    // Slash-free patterns match the file name at any depth (e.g. *.ts).
+                    components
+                        .last()
+                        .is_some_and(|name| Self::segment_match(glob, name))
                 }
             });
             if !matched_any {
@@ -74,6 +77,80 @@ impl QueryConstraints {
         }
 
         true
+    }
+
+    fn matches_negative(neg: &str, path: &str, components: &[&str]) -> bool {
+        if neg.contains('*') || neg.contains('?') {
+            if Self::glob_match(neg, path) {
+                return true;
+            }
+            // A glob naming a directory also excludes everything beneath it.
+            for end in 1..components.len() {
+                if Self::glob_match(neg, &components[..end].join("/")) {
+                    return true;
+                }
+            }
+            !neg.contains('/')
+                && components
+                    .last()
+                    .is_some_and(|name| Self::segment_match(neg, name))
+        } else {
+            let needle: Vec<&str> = neg.split('/').filter(|c| !c.is_empty()).collect();
+            Self::contains_components(components, &needle)
+        }
+    }
+
+    fn contains_components(path: &[&str], needle: &[&str]) -> bool {
+        !needle.is_empty()
+            && needle.len() <= path.len()
+            && path.windows(needle.len()).any(|window| window == needle)
+    }
+
+    fn glob_match(pattern: &str, path: &str) -> bool {
+        let pat: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+        let segs: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+        Self::glob_match_segments(&pat, &segs)
+    }
+
+    fn glob_match_segments(pattern: &[&str], path: &[&str]) -> bool {
+        if pattern.is_empty() {
+            return path.is_empty();
+        }
+        if pattern[0] == "**" {
+            // ** spans zero or more whole path segments.
+            return (0..=path.len())
+                .any(|skip| Self::glob_match_segments(&pattern[1..], &path[skip..]));
+        }
+        !path.is_empty()
+            && Self::segment_match(pattern[0], path[0])
+            && Self::glob_match_segments(&pattern[1..], &path[1..])
+    }
+
+    fn segment_match(pattern: &str, text: &str) -> bool {
+        let pat: Vec<char> = pattern.chars().collect();
+        let txt: Vec<char> = text.chars().collect();
+        let (mut p, mut t) = (0, 0);
+        let (mut star, mut star_text) = (None, 0);
+        while t < txt.len() {
+            if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
+                p += 1;
+                t += 1;
+            } else if p < pat.len() && pat[p] == '*' {
+                star = Some(p);
+                star_text = t;
+                p += 1;
+            } else if let Some(star_p) = star {
+                p = star_p + 1;
+                star_text += 1;
+                t = star_text;
+            } else {
+                return false;
+            }
+        }
+        while p < pat.len() && pat[p] == '*' {
+            p += 1;
+        }
+        p == pat.len()
     }
 }
 

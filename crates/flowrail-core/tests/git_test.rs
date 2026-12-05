@@ -197,3 +197,64 @@ fn test_git_co_change_coupling_discovery() {
     assert_eq!(coupled[0].co_change_count, 2);
     assert_eq!(coupled[0].confidence_percentage, 100);
 }
+
+#[test]
+fn test_git_co_change_coupling_nested_workspace() {
+    let guard = TempDirGuard::new("flowrail_co_change_nested_test");
+    let root = guard.path();
+    let app_src = root.join("packages/app/src");
+    std::fs::create_dir_all(&app_src).unwrap();
+
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .expect("git failed");
+        assert!(status.success());
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Tester"]);
+    run(&["config", "user.email", "test@flowrail.dev"]);
+
+    // Commit 1: a.ts and b.ts together inside the nested workspace
+    std::fs::write(app_src.join("a.ts"), "a1").unwrap();
+    std::fs::write(app_src.join("b.ts"), "b1").unwrap();
+    run(&["add", "packages/app/src/a.ts", "packages/app/src/b.ts"]);
+    run(&["commit", "-m", "commit 1: A and B"]);
+
+    // Commit 2: a.ts and b.ts together again
+    std::fs::write(app_src.join("a.ts"), "a2").unwrap();
+    std::fs::write(app_src.join("b.ts"), "b2").unwrap();
+    run(&["add", "packages/app/src/a.ts", "packages/app/src/b.ts"]);
+    run(&["commit", "-m", "commit 2: A and B"]);
+
+    // Commit 3: c.ts alone
+    std::fs::write(app_src.join("c.ts"), "c1").unwrap();
+    run(&["add", "packages/app/src/c.ts"]);
+    run(&["commit", "-m", "commit 3: C alone"]);
+
+    // Nested workspace query: targets and results are workspace-relative
+    let workspace = root.join("packages/app");
+    let coupled =
+        GitStatusResolver::find_co_changed_files(&workspace, &["src/a.ts".to_string()], 50, 2);
+
+    assert_eq!(coupled.len(), 1);
+    assert_eq!(coupled[0].file_path, "src/b.ts");
+    assert_eq!(coupled[0].co_change_count, 2);
+    assert_eq!(coupled[0].confidence_percentage, 100);
+
+    // Repo-root query over the same history stays correct
+    let coupled_root = GitStatusResolver::find_co_changed_files(
+        root,
+        &["packages/app/src/a.ts".to_string()],
+        50,
+        2,
+    );
+
+    assert_eq!(coupled_root.len(), 1);
+    assert_eq!(coupled_root[0].file_path, "packages/app/src/b.ts");
+    assert_eq!(coupled_root[0].co_change_count, 2);
+    assert_eq!(coupled_root[0].confidence_percentage, 100);
+}
