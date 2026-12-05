@@ -229,6 +229,115 @@ fn test_contract_hasher_formatting_outside_literals_remains_cosmetic() {
 }
 
 #[test]
+fn test_contract_breaking_optional_parameter_becomes_required() {
+    let before = vec![ExportedSymbolContract {
+        symbol_name: "f".to_string(),
+        kind: ContractKind::FunctionSignature,
+        normalized_signature: "function f(x?: number): void".to_string(),
+        signature_hash: "hash_fn_1".to_string(),
+    }];
+
+    let after = vec![ExportedSymbolContract {
+        symbol_name: "f".to_string(),
+        kind: ContractKind::FunctionSignature,
+        normalized_signature: "function f(x: number): void".to_string(),
+        signature_hash: "hash_fn_2".to_string(),
+    }];
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Changing x?: number to x: number breaks existing callers that omit the argument"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Breaking);
+    assert!(
+        diff.breaking_reasons
+            .iter()
+            .any(|r| r.contains("became required")),
+        "Expected a became-required breaking reason, got: {:?}",
+        diff.breaking_reasons
+    );
+}
+
+#[test]
+fn test_contract_breaking_default_initializer_removed() {
+    let before = vec![ExportedSymbolContract {
+        symbol_name: "f".to_string(),
+        kind: ContractKind::FunctionSignature,
+        normalized_signature: "function f(x: number = 5): void".to_string(),
+        signature_hash: "hash_fn_1".to_string(),
+    }];
+
+    let after = vec![ExportedSymbolContract {
+        symbol_name: "f".to_string(),
+        kind: ContractKind::FunctionSignature,
+        normalized_signature: "function f(x: number): void".to_string(),
+        signature_hash: "hash_fn_2".to_string(),
+    }];
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        diff.is_breaking,
+        "Removing a default initializer makes the parameter required and breaks callers that omit it"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::Breaking);
+}
+
+#[test]
+fn test_contract_compatible_required_parameter_becomes_optional() {
+    let before = vec![ExportedSymbolContract {
+        symbol_name: "f".to_string(),
+        kind: ContractKind::FunctionSignature,
+        normalized_signature: "function f(x: number): void".to_string(),
+        signature_hash: "hash_fn_1".to_string(),
+    }];
+
+    let after = vec![ExportedSymbolContract {
+        symbol_name: "f".to_string(),
+        kind: ContractKind::FunctionSignature,
+        normalized_signature: "function f(x?: number): void".to_string(),
+        signature_hash: "hash_fn_2".to_string(),
+    }];
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        !diff.is_breaking,
+        "Widening x: number to x?: number keeps existing callers valid"
+    );
+    assert_eq!(diff.delta_kind, ContractDeltaKind::CompatibleAdditive);
+    assert!(diff.breaking_reasons.is_empty());
+}
+
+#[test]
+fn test_contract_compatible_trailing_default_parameter_added() {
+    let before = vec![ExportedSymbolContract {
+        symbol_name: "fetchUser".to_string(),
+        kind: ContractKind::FunctionSignature,
+        normalized_signature: "function fetchUser(userId: string): Promise<User>".to_string(),
+        signature_hash: "hash_fn_1".to_string(),
+    }];
+
+    let after = vec![ExportedSymbolContract {
+        symbol_name: "fetchUser".to_string(),
+        kind: ContractKind::FunctionSignature,
+        normalized_signature:
+            "function fetchUser(userId: string, retries: number = 3): Promise<User>".to_string(),
+        signature_hash: "hash_fn_2".to_string(),
+    }];
+
+    let diff = ContractHasher::diff_surfaces(&before, &after);
+    assert!(diff.is_mutated);
+    assert!(
+        !diff.is_breaking,
+        "Appending a parameter with a default value is backward-compatible"
+    );
+    assert!(diff.breaking_reasons.is_empty());
+}
+
+#[test]
 fn test_diff_surfaces_punctuation_spacing_invariance() {
     let before = vec![ExportedSymbolContract {
         symbol_name: "CalculateTaxPayload".to_string(),
