@@ -333,6 +333,147 @@ fn test_artifact_rejects_excessive_bounded_steps_adhd_rule_9() {
     );
 }
 
+fn enrichment_with_grounding(
+    grounded_symbols: Vec<String>,
+    grounded_files: Vec<String>,
+) -> AiEnrichment {
+    AiEnrichment {
+        status: EnrichmentStatus::Enriched,
+        human_readable_summary: "Some summary".to_string(),
+        adhd_view: AdhdView {
+            headline_action: "Edit some code.".to_string(),
+            state_anchor: "Gate 0 of 2".to_string(),
+            estimated_duration: "5 mins".to_string(),
+            bounded_steps: vec!["1. Do something".to_string()],
+            visible_wins: vec![],
+            terminal_action: "Run test".to_string(),
+            error_diagnostic: None,
+        },
+        anti_slop_contract: AntiSlopContract {
+            grounded_symbols,
+            grounded_files,
+            tangent_free: true,
+            zero_conversational_fluff: true,
+            direct_payload: true,
+            validation_passed: false,
+        },
+        enrichment_timestamp: None,
+    }
+}
+
+#[test]
+fn test_artifact_rejects_empty_grounded_symbol() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+
+    let enrichment = enrichment_with_grounding(vec![String::new()], vec!["src/tax.ts".to_string()]);
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_SYMBOL_REJECTED"),
+        "Empty grounded symbol must be rejected, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_rejects_empty_grounded_file() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+
+    let enrichment = enrichment_with_grounding(
+        vec!["src/tax.ts#TaxCalculator".to_string()],
+        vec![String::new()],
+    );
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_FILE_REJECTED"),
+        "Empty grounded file must be rejected, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_rejects_partial_grounded_symbol() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+
+    // "tax.ts#Tax" is a substring of the canonical "src/tax.ts#TaxCalculator" but not an identity.
+    let enrichment = enrichment_with_grounding(
+        vec!["tax.ts#Tax".to_string()],
+        vec!["src/tax.ts".to_string()],
+    );
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_SYMBOL_REJECTED"),
+        "Partial grounded symbol must be rejected, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_rejects_suffix_colliding_grounded_file() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+
+    // Invented path that merely ends with the canonical "src/tax.ts".
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+    let enrichment = enrichment_with_grounding(
+        vec!["src/tax.ts#TaxCalculator".to_string()],
+        vec!["evil/src/tax.ts".to_string()],
+    );
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_FILE_REJECTED"),
+        "Suffix-colliding grounded file must be rejected, got: {}",
+        err
+    );
+
+    // Bare basename is only a suffix of the canonical path, not an identity.
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+    let enrichment = enrichment_with_grounding(
+        vec!["src/tax.ts#TaxCalculator".to_string()],
+        vec!["tax.ts".to_string()],
+    );
+    let err = artifact
+        .apply_and_validate_enrichment(enrichment)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("HALLUCINATED_FILE_REJECTED"),
+        "Suffix-only grounded file must be rejected, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_artifact_accepts_separator_normalized_grounded_file() {
+    let plan = make_dummy_plan();
+    let workspace = PathBuf::from("/fake/workspace");
+    let mut artifact = FlowrailArtifact::from_plan(&plan, &workspace, None);
+
+    // Windows separators and a leading ./ still denote the canonical workspace-relative identity.
+    let enrichment = enrichment_with_grounding(
+        vec!["src/tax.ts#TaxCalculator".to_string()],
+        vec!["src\\tax.ts".to_string(), "./src/external.ts".to_string()],
+    );
+    let result = artifact.apply_and_validate_enrichment(enrichment);
+    assert!(
+        result.is_ok(),
+        "Separator-normalized canonical file references must pass, got: {:?}",
+        result.err()
+    );
+}
+
 #[test]
 fn test_artifact_disk_persistence() {
     let plan = make_dummy_plan();

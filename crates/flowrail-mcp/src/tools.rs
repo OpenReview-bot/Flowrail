@@ -552,6 +552,17 @@ impl CorridorMcpEngine {
     }
 
     fn tool_open(&mut self, args: &Value) -> Result<String> {
+        if let Some(existing) = &self.session
+            && existing.has_outstanding_checkpoints()
+        {
+            return Err(anyhow!(
+                "ACTIVE_SESSION_CONFLICT: Corridor {} still has {} uncommitted checkpoint(s). \
+                Roll back or complete the active session before opening a new corridor.",
+                existing.plan.corridor_id,
+                existing.checkpoints.len()
+            ));
+        }
+
         let entry_symbol = args
             .get("entry_symbol")
             .and_then(|v| v.as_str())
@@ -826,7 +837,7 @@ impl CorridorMcpEngine {
         let contract_diff =
             flowrail_core::contract::ContractHasher::diff_surfaces(&pre_contracts, &post_contracts);
 
-        let diagnostics = TsGateVerifier::verify_gate_edit(
+        let verification = TsGateVerifier::verify_gate_edit(
             &self.workspace_root,
             &rel_path,
             &new_content,
@@ -836,7 +847,10 @@ impl CorridorMcpEngine {
                 self.run_tsc_on_advance
             },
         )?;
-        let typecheck_ran = !dry_run && self.run_tsc_on_advance;
+        let diagnostics = verification.diagnostics;
+        let syntax_clean = verification.syntax_clean;
+        // Report what the compiler actually did, not what configuration requested.
+        let typecheck_ran = verification.typecheck_ran;
         let diagnostics_scope = if typecheck_ran {
             "syntax_and_tsc"
         } else {
@@ -864,7 +878,7 @@ impl CorridorMcpEngine {
                 "impacted_callers": impacted_callers,
                 "pre_contract_hash": pre_hash,
                 "post_contract_hash": post_hash,
-                "syntax_clean": diagnostics.is_empty(),
+                "syntax_clean": syntax_clean,
                 "typecheck_ran": false,
                 "diagnostics_scope": "syntax_only",
                 "diagnostics_clean": diagnostics.is_empty(),
@@ -913,7 +927,7 @@ impl CorridorMcpEngine {
             "impacted_callers": impacted_callers,
             "pre_contract_hash": pre_hash,
             "post_contract_hash": post_hash,
-            "syntax_clean": diagnostics.is_empty(),
+            "syntax_clean": syntax_clean,
             "typecheck_ran": typecheck_ran,
             "diagnostics_scope": diagnostics_scope,
             "diagnostics_clean": diagnostics.is_empty(),
@@ -934,6 +948,22 @@ impl CorridorMcpEngine {
             .session
             .as_mut()
             .ok_or_else(|| anyhow!("No active corridor session."))?;
+
+        // A stored clean verdict covers only the exact bytes it was computed
+        // for; refuse to advance if the gate file changed on disk since.
+        if let Ok(idx) = session.current_gate_index()
+            && let Some(chk) = session.checkpoints.get(&idx)
+            && let Some(proposed) = &chk.proposed_content
+        {
+            let disk =
+                fs::read_to_string(self.workspace_root.join(&chk.file_path)).unwrap_or_default();
+            if disk != *proposed {
+                return Err(anyhow!(
+                    "STALE_VERDICT: {} changed on disk after its verification verdict was recorded. Re-run corridor_propose_edit so the current bytes are verified before advancing.",
+                    chk.file_path
+                ));
+            }
+        }
 
         let new_phase = session.advance_gate()?;
         let state_file = self.workspace_root.join(".corridor/active_session.json");
