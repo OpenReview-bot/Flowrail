@@ -810,9 +810,19 @@ impl CorridorMcpEngine {
             .collect();
         let abs_path = self.workspace_root.join(&rel_path);
         let (original_content, file_existed_originally) =
-            session.get_or_snapshot_file(gate_index, &rel_path);
-        let current_disk_content =
-            fs::read_to_string(&abs_path).unwrap_or_else(|_| original_content.clone());
+            session.get_or_snapshot_file(gate_index, &rel_path)?;
+        let current_disk_content = match fs::read_to_string(&abs_path) {
+            Ok(content) => content,
+            // Only a missing file has no disk content; any other read failure must stop the edit instead of silently editing the stale snapshot.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => original_content.clone(),
+            Err(e) => {
+                return Err(anyhow!(
+                    "SNAPSHOT_READ_FAILED: Cannot read {}: {}",
+                    rel_path,
+                    e
+                ));
+            }
+        };
 
         let new_content = if let Some(full) = args.get("new_file_content").and_then(|v| v.as_str())
         {
