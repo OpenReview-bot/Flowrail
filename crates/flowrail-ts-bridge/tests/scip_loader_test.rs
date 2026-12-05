@@ -197,20 +197,38 @@ export function mentions(): string {\n\
     assert_eq!(line, 5, "type reference site must be the signature line");
 
     // Call to a private (non-exported) same-file helper.
-    let (kind, line) =
-        edge_between(&graph, "src/checkout.ts#checkout", "src/checkout.ts#computeTax")
-            .expect("checkout -> computeTax same-file call edge must exist");
+    let (kind, line) = edge_between(
+        &graph,
+        "src/checkout.ts#checkout",
+        "src/checkout.ts#computeTax",
+    )
+    .expect("checkout -> computeTax same-file call edge must exist");
     assert_eq!(kind, EdgeKind::Calls);
-    assert_eq!(line, 6, "call site must be the line of the computeTax() call");
+    assert_eq!(
+        line, 6,
+        "call site must be the line of the computeTax() call"
+    );
 
     // A local binding shadowing the top-level name must not create a false edge.
     assert!(
-        edge_between(&graph, "src/checkout.ts#shadowed", "src/checkout.ts#computeTax").is_none(),
+        edge_between(
+            &graph,
+            "src/checkout.ts#shadowed",
+            "src/checkout.ts#computeTax"
+        )
+        .is_none(),
         "shadowed local computeTax must not resolve to the top-level declaration"
     );
 
     // A name mentioned only inside a string literal is not a reference.
-    assert!(edge_between(&graph, "src/checkout.ts#mentions", "src/checkout.ts#computeTax").is_none());
+    assert!(
+        edge_between(
+            &graph,
+            "src/checkout.ts#mentions",
+            "src/checkout.ts#computeTax"
+        )
+        .is_none()
+    );
     assert!(edge_between(&graph, "src/checkout.ts#mentions", "src/checkout.ts#Config").is_none());
 
     assert_eq!(graph.edge_count(), 2);
@@ -220,8 +238,10 @@ export function mentions(): string {\n\
 
 #[test]
 fn test_same_file_dependencies_flow_into_corridors() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("flowrail_same_file_corridor_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!(
+        "flowrail_same_file_corridor_{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(temp_dir.join("src")).unwrap();
 

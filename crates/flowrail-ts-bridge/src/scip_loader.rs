@@ -367,7 +367,9 @@ impl ScipGraphBuilder {
             // Repeated references collapse into one edge at the earliest site.
             let mut best: HashMap<(&str, &str, EdgeKind), usize> = HashMap::new();
             for reference in &references {
-                let Some(target) = nodes.iter().find(|n| n.display_name == reference.target_name)
+                let Some(target) = nodes
+                    .iter()
+                    .find(|n| n.display_name == reference.target_name)
                 else {
                     continue;
                 };
