@@ -224,8 +224,7 @@ fn test_contract_hasher_formatting_outside_literals_remains_cosmetic() {
         "Formatting-only differences outside literals must stay cosmetic"
     );
 
-    let normalized =
-        ContractHasher::normalize_signature_tokens("export type Status = \"a  b\";");
+    let normalized = ContractHasher::normalize_signature_tokens("export type Status = \"a  b\";");
     assert_eq!(normalized, "export type Status = \"a  b\" ;");
 }
 
