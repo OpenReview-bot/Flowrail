@@ -215,8 +215,15 @@ impl FlowrailArtifact {
             .unwrap_or_default()
             .as_secs();
 
+        // Content-addressed identity: distinct plan content must never share an
+        // artifact file, even when generated within the same second.
+        let plan_json = serde_json::to_string(plan).unwrap_or_default();
         let artifact_hash = blake3::hash(
-            format!("{}:{}:{}", plan.corridor_id, plan.entry_gate_symbol, now).as_bytes(),
+            format!(
+                "{}:{}:{}",
+                plan.corridor_id, plan.entry_gate_symbol, plan_json
+            )
+            .as_bytes(),
         )
         .to_hex();
         let artifact_id = format!("art-plan-{}", &artifact_hash[..12]);
