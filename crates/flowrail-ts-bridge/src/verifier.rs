@@ -208,7 +208,7 @@ mod tests {
         let child = spawn_helper("hang");
         let start = std::time::Instant::now();
         let result = run_command_with_timeout(child, std::time::Duration::from_millis(500));
-        assert_eq!(result.unwrap_err(), true, "hanging child must time out");
+        assert!(result.unwrap_err(), "hanging child must time out");
         assert!(
             start.elapsed() < std::time::Duration::from_secs(10),
             "hanging child must be killed and reaped promptly"
