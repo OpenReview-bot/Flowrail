@@ -483,7 +483,17 @@ impl TsConfigResolver {
             workspace_root.to_path_buf()
         };
 
-        for (pattern, targets) in &self.paths {
+        // TypeScript precedence: exact patterns first, then wildcards by longest prefix.
+        let mut patterns: Vec<(&String, &Vec<String>)> = self.paths.iter().collect();
+        patterns.sort_by(|(a, _), (b, _)| {
+            let rank = |p: &str| match p.split_once('*') {
+                None => (0, std::cmp::Reverse(0)),
+                Some((prefix, _)) => (1, std::cmp::Reverse(prefix.len())),
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
+
+        for (pattern, targets) in patterns {
             if let Some((prefix, suffix)) = pattern.split_once('*') {
                 if clean.starts_with(prefix) && clean.ends_with(suffix) {
                     let wildcard = &clean[prefix.len()..clean.len() - suffix.len()];

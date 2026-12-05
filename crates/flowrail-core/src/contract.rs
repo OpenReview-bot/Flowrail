@@ -44,6 +44,8 @@ pub struct ContractDiff {
     pub modified_symbols: Vec<String>,
 }
 
+pub type NormalizedContractEntry = (String, ContractKind, Option<String>);
+
 pub struct ContractHasher;
 
 impl ContractHasher {
@@ -161,15 +163,25 @@ impl ContractHasher {
     /// Computes a deterministic BLAKE3 hash over sorted normalized symbol contracts.
     pub fn hash_normalized_surface(contracts: &[ExportedSymbolContract]) -> String {
         let mut hasher = blake3::Hasher::new();
-        let mut sorted: Vec<&ExportedSymbolContract> = contracts.iter().collect();
-        sorted.sort_by(|a, b| a.symbol_name.cmp(&b.symbol_name));
+        let mut entries: Vec<(&String, String, &Option<String>)> = contracts
+            .iter()
+            .map(|c| {
+                (
+                    &c.symbol_name,
+                    Self::normalize_signature_tokens(&c.normalized_signature),
+                    &c.inferred_return_evidence,
+                )
+            })
+            .collect();
+        // Canonical (name, signature, evidence) order: every signature under a name feeds the
+        // hash, so an overload set hashes by membership, not declaration order.
+        entries.sort();
 
-        for item in sorted {
-            hasher.update(item.symbol_name.as_bytes());
+        for (name, compact, inferred_evidence) in entries {
+            hasher.update(name.as_bytes());
             hasher.update(b":");
-            let compact = Self::normalize_signature_tokens(&item.normalized_signature);
             hasher.update(compact.as_bytes());
-            if let Some(evidence) = &item.inferred_return_evidence {
+            if let Some(evidence) = inferred_evidence {
                 hasher.update(b"#inferred:");
                 hasher.update(evidence.as_bytes());
             }
@@ -178,19 +190,41 @@ impl ContractHasher {
         hasher.finalize().to_hex().to_string()
     }
 
+    /// Groups every signature declared under each symbol name (overload sets),
+    /// sorted so group comparison is declaration-order insensitive.
     fn index_surface_contracts(
         contracts: &[ExportedSymbolContract],
-    ) -> HashMap<&String, (String, ContractKind, Option<String>)> {
-        contracts
-            .iter()
-            .map(|c| {
-                let compact = Self::normalize_signature_tokens(&c.normalized_signature);
-                (
-                    &c.symbol_name,
-                    (compact, c.kind, c.inferred_return_evidence.clone()),
-                )
-            })
-            .collect()
+    ) -> HashMap<&String, Vec<NormalizedContractEntry>> {
+        let mut index: HashMap<&String, Vec<NormalizedContractEntry>> = HashMap::new();
+        for c in contracts {
+            let compact = Self::normalize_signature_tokens(&c.normalized_signature);
+            index.entry(&c.symbol_name).or_default().push((
+                compact,
+                c.kind,
+                c.inferred_return_evidence.clone(),
+            ));
+        }
+        for group in index.values_mut() {
+            group.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        }
+        index
+    }
+
+    /// Entries of `group` not covered by `other`, accounting for duplicates.
+    fn signature_set_difference<'a>(
+        group: &'a [NormalizedContractEntry],
+        other: &[NormalizedContractEntry],
+    ) -> Vec<&'a NormalizedContractEntry> {
+        let mut remaining: Vec<&NormalizedContractEntry> = other.iter().collect();
+        let mut difference = Vec::new();
+        for entry in group {
+            if let Some(pos) = remaining.iter().position(|e| *e == entry) {
+                remaining.remove(pos);
+            } else {
+                difference.push(entry);
+            }
+        }
+        difference
     }
 
     pub fn diff_surfaces(
@@ -208,26 +242,40 @@ impl ContractHasher {
         let before_map = Self::index_surface_contracts(before);
         let after_map = Self::index_surface_contracts(after);
 
-        for (name, (sig_b, kind_b, evidence_b)) in &before_map {
-            if let Some((sig_a, kind_a, evidence_a)) = after_map.get(name) {
-                if sig_b != sig_a || kind_b != kind_a || evidence_b != evidence_a {
-                    modified.push((*name).clone());
-                    if let Some(reason) =
-                        Self::classify_symbol_change(name, *kind_b, sig_b, *kind_a, sig_a)
-                    {
-                        breaking_reasons.push(reason);
-                    }
-                    // An inferred return type cannot be verified from the header alone, so changed return evidence is conservatively breaking.
-                    if evidence_b != evidence_a && evidence_a.is_some() {
-                        breaking_reasons.push(format!(
-                            "Function '{}' return type is inferred; its return evidence changed and compatibility cannot be verified from the signature alone",
-                            name
-                        ));
-                    }
-                }
-            } else {
+        for (name, group_b) in &before_map {
+            let Some(group_a) = after_map.get(name) else {
                 removed.push((*name).clone());
                 breaking_reasons.push(format!("Removed exported symbol '{}'", name));
+                continue;
+            };
+            if group_b == group_a {
+                continue;
+            }
+            modified.push((*name).clone());
+            if let ([(sig_b, kind_b, evidence_b)], [(sig_a, kind_a, evidence_a)]) =
+                (group_b.as_slice(), group_a.as_slice())
+            {
+                if let Some(reason) =
+                    Self::classify_symbol_change(name, *kind_b, sig_b, *kind_a, sig_a)
+                {
+                    breaking_reasons.push(reason);
+                }
+                // An inferred return type cannot be verified from the header alone, so changed return evidence is conservatively breaking.
+                if evidence_b != evidence_a && evidence_a.is_some() {
+                    breaking_reasons.push(format!(
+                        "Function '{}' return type is inferred; its return evidence changed and compatibility cannot be verified from the signature alone",
+                        name
+                    ));
+                }
+            } else {
+                // Overload-set change: a signature that disappeared was callable
+                // before, so losing it breaks existing consumers.
+                for (sig, _, _) in Self::signature_set_difference(group_b, group_a) {
+                    breaking_reasons.push(format!(
+                        "Signature '{}' was removed from exported symbol '{}'",
+                        sig, name
+                    ));
+                }
             }
         }
 
