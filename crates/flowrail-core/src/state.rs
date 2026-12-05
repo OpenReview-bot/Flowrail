@@ -66,6 +66,12 @@ impl CorridorSession {
         }
     }
 
+    /// Checkpoints are the only rollback record for applied edits, so a session that
+    /// has not completed must not be replaced while any are still outstanding.
+    pub fn has_outstanding_checkpoints(&self) -> bool {
+        self.phase != SessionPhase::Completed && !self.checkpoints.is_empty()
+    }
+
     pub fn check_git_freshness(&self) -> GitFreshness {
         let current_commit = crate::git::GitStatusResolver::get_head_commit(&self.workspace_root);
         let is_stale = match (&self.built_at_commit, &current_commit) {
