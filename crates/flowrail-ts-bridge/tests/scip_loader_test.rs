@@ -1,6 +1,16 @@
-use flowrail_core::graph::NodeRole;
+use flowrail_core::graph::{CodebaseGraph, EdgeKind, NodeRole};
+use flowrail_core::pruning::PruningConfig;
+use flowrail_core::slicer::{CorridorSlicer, SliceIntent};
 use flowrail_ts_bridge::scip_loader::ScipGraphBuilder;
 use std::fs;
+
+fn edge_between(graph: &CodebaseGraph, from: &str, to: &str) -> Option<(EdgeKind, usize)> {
+    let from_idx = graph.get_node_index(from)?;
+    let to_idx = graph.get_node_index(to)?;
+    let edge_idx = graph.graph.find_edge(from_idx, to_idx)?;
+    let edge = &graph.graph[edge_idx];
+    Some((edge.kind, edge.call_site_line))
+}
 
 #[test]
 fn test_build_from_directory_ast_fallback() {
@@ -120,4 +130,181 @@ fn test_scip_parameter_symbol_filter() {
     assert!(!ScipGraphBuilder::is_parameter_symbol(
         "src/send-ledger.ts#SendLedger.accepted"
     ));
+}
+
+#[test]
+fn test_build_from_directory_same_file_call_edge() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_same_file_edge_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    // Issue #41 reproduction: one file, no imports, outer calls inner in the same file.
+    let code = "export function inner(): number { return 1; }\n\
+                export function outer(): number { return inner(); }\n\
+                export function unrelated(): number { return 42; }\n";
+    fs::write(temp_dir.join("src/module.ts"), code).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    let (kind, line) = edge_between(&graph, "src/module.ts#outer", "src/module.ts#inner")
+        .expect("outer -> inner same-file call edge must exist");
+    assert_eq!(kind, EdgeKind::Calls);
+    assert_eq!(line, 2, "call site must be the line of the inner() call");
+
+    assert!(edge_between(&graph, "src/module.ts#outer", "src/module.ts#unrelated").is_none());
+    assert!(edge_between(&graph, "src/module.ts#unrelated", "src/module.ts#inner").is_none());
+    assert!(edge_between(&graph, "src/module.ts#inner", "src/module.ts#outer").is_none());
+    assert_eq!(graph.edge_count(), 1);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_build_from_directory_same_file_type_private_shadow_and_string() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("flowrail_same_file_oracle_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let code = "\
+export interface Config { limit: number; }\n\
+\n\
+function computeTax(amount: number): number { return amount * 2; }\n\
+\n\
+export function checkout(amount: number, cfg: Config): number {\n\
+    return computeTax(amount) + cfg.limit;\n\
+}\n\
+\n\
+export function shadowed(): number {\n\
+    const computeTax = (n: number): number => n + 1;\n\
+    return computeTax(10);\n\
+}\n\
+\n\
+export function mentions(): string {\n\
+    return \"computeTax Config\";\n\
+}\n";
+    fs::write(temp_dir.join("src/checkout.ts"), code).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    // Type reference to a same-file contract in a signature.
+    let (kind, line) = edge_between(&graph, "src/checkout.ts#checkout", "src/checkout.ts#Config")
+        .expect("checkout -> Config same-file type edge must exist");
+    assert_eq!(kind, EdgeKind::ReferencesType);
+    assert_eq!(line, 5, "type reference site must be the signature line");
+
+    // Call to a private (non-exported) same-file helper.
+    let (kind, line) = edge_between(
+        &graph,
+        "src/checkout.ts#checkout",
+        "src/checkout.ts#computeTax",
+    )
+    .expect("checkout -> computeTax same-file call edge must exist");
+    assert_eq!(kind, EdgeKind::Calls);
+    assert_eq!(
+        line, 6,
+        "call site must be the line of the computeTax() call"
+    );
+
+    // A local binding shadowing the top-level name must not create a false edge.
+    assert!(
+        edge_between(
+            &graph,
+            "src/checkout.ts#shadowed",
+            "src/checkout.ts#computeTax"
+        )
+        .is_none(),
+        "shadowed local computeTax must not resolve to the top-level declaration"
+    );
+
+    // A name mentioned only inside a string literal is not a reference.
+    assert!(
+        edge_between(
+            &graph,
+            "src/checkout.ts#mentions",
+            "src/checkout.ts#computeTax"
+        )
+        .is_none()
+    );
+    assert!(edge_between(&graph, "src/checkout.ts#mentions", "src/checkout.ts#Config").is_none());
+
+    assert_eq!(graph.edge_count(), 2);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_same_file_dependencies_flow_into_corridors() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "flowrail_same_file_corridor_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let code = "\
+function computeTax(amount: number): number { return amount * 2; }\n\
+\n\
+export function checkout(amount: number): number { return computeTax(amount); }\n\
+\n\
+export function report(amount: number): number { return checkout(amount) + 1; }\n";
+    fs::write(temp_dir.join("src/orders.ts"), code).unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+    let config = PruningConfig::default();
+
+    let plan = CorridorSlicer::slice(
+        &graph,
+        "src/orders.ts#report",
+        SliceIntent::ReadFlow,
+        None,
+        &config,
+    )
+    .expect("Read corridor slice should succeed");
+    let gate_symbols: Vec<&str> = plan
+        .gates
+        .iter()
+        .map(|g| g.node.symbol_id.as_str())
+        .collect();
+    assert!(gate_symbols.contains(&"src/orders.ts#report"));
+    assert!(
+        gate_symbols.contains(&"src/orders.ts#checkout"),
+        "read corridor must include the same-file caller checkout, got {gate_symbols:?}"
+    );
+    assert!(
+        gate_symbols.contains(&"src/orders.ts#computeTax"),
+        "read corridor must include the same-file callee computeTax, got {gate_symbols:?}"
+    );
+
+    let plan = CorridorSlicer::slice(
+        &graph,
+        "src/orders.ts#report",
+        SliceIntent::MutateContract,
+        Some("src/orders.ts#computeTax"),
+        &config,
+    )
+    .expect("Mutation corridor slice should succeed");
+    assert_eq!(
+        plan.target_mutation_symbol.as_deref(),
+        Some("src/orders.ts#computeTax")
+    );
+    let gate_symbols: Vec<&str> = plan
+        .gates
+        .iter()
+        .map(|g| g.node.symbol_id.as_str())
+        .collect();
+    assert!(
+        gate_symbols.contains(&"src/orders.ts#checkout"),
+        "mutation corridor must traverse the same-file caller checkout, got {gate_symbols:?}"
+    );
+    assert!(
+        gate_symbols.contains(&"src/orders.ts#computeTax"),
+        "mutation corridor must include the target computeTax, got {gate_symbols:?}"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

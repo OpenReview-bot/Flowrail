@@ -106,6 +106,145 @@ export class TaxCalculator {
 }
 
 #[test]
+fn test_class_base_change_mutates_contract() {
+    let ts_before = r#"
+export class A {
+    run(): void {}
+}
+
+export class B {
+}
+
+export class C extends A {}
+"#;
+    let ts_after = r#"
+export class A {
+    run(): void {}
+}
+
+export class B {
+}
+
+export class C extends B {}
+"#;
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let class_c = contracts_before
+        .iter()
+        .find(|c| c.symbol_name == "C")
+        .unwrap();
+    assert!(
+        class_c.normalized_signature.contains("extends A"),
+        "Class surface must capture heritage, got: {}",
+        class_c.normalized_signature
+    );
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(
+        diff.is_mutated,
+        "Changing the base class MUST mutate the contract surface"
+    );
+    assert!(diff.modified_symbols.contains(&"C".to_string()));
+    assert!(
+        diff.is_breaking,
+        "Losing inherited members via a base swap must not be classified cosmetic"
+    );
+    assert_eq!(
+        diff.delta_kind,
+        flowrail_core::contract::ContractDeltaKind::Breaking
+    );
+}
+
+#[test]
+fn test_class_implements_change_mutates_contract() {
+    let ts_before = r#"
+export interface Runner { run(): void; }
+export interface Walker { walk(): void; }
+export class C implements Runner {
+    run(): void {}
+}
+"#;
+    let ts_after = r#"
+export interface Runner { run(): void; }
+export interface Walker { walk(): void; }
+export class C implements Walker {
+    run(): void {}
+}
+"#;
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(
+        diff.is_mutated,
+        "Changing the implemented interface MUST mutate the contract surface"
+    );
+    assert!(diff.modified_symbols.contains(&"C".to_string()));
+    assert!(diff.is_breaking);
+}
+
+#[test]
+fn test_class_generic_base_change_mutates_contract() {
+    let ts_before = r#"
+export class Repo<T> {}
+export class UserRepo extends Repo<string> {}
+"#;
+    let ts_after = r#"
+export class Repo<T> {}
+export class UserRepo extends Repo<number> {}
+"#;
+
+    let path = Path::new("test.ts");
+    let hash_before = TsAstSlicer::compute_file_contract_hash(path, ts_before).unwrap();
+    let hash_after = TsAstSlicer::compute_file_contract_hash(path, ts_after).unwrap();
+    assert_ne!(
+        hash_before, hash_after,
+        "Changing a generic base argument MUST change the contract hash"
+    );
+}
+
+#[test]
+fn test_class_heritage_formatting_only_is_cosmetic() {
+    let ts_before = r#"
+export class A {
+    run(): void {}
+}
+export class C extends A {}
+"#;
+    let ts_after = r#"
+export class A {
+    run(): void {}
+}
+export class C
+    extends A
+{
+}
+"#;
+
+    let path = Path::new("test.ts");
+    let contracts_before = TsAstSlicer::extract_exported_contracts(path, ts_before).unwrap();
+    let contracts_after = TsAstSlicer::extract_exported_contracts(path, ts_after).unwrap();
+
+    let diff =
+        flowrail_core::contract::ContractHasher::diff_surfaces(&contracts_before, &contracts_after);
+    assert!(
+        !diff.is_mutated,
+        "Formatting-only heritage edits must NOT mutate the contract surface"
+    );
+    assert_eq!(
+        diff.delta_kind,
+        flowrail_core::contract::ContractDeltaKind::Cosmetic
+    );
+}
+
+#[test]
 fn test_ast_slicer_extracts_method_level_line_ranges() {
     let source = r#"export class SendLedger {
     private count = 0;
