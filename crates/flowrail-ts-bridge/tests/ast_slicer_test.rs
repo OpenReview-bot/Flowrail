@@ -50,6 +50,60 @@ export class OrderService {
 }
 
 #[test]
+fn test_ast_slicer_extracts_variable_declared_symbols() {
+    let ts_code = "export const checkout = () => 1;\n\
+export const TAX_RATE = 0.2, computeTotal = function (amount: number): number { return amount * (1 + TAX_RATE); };\n\
+const localHelper = () => 2;\n";
+
+    let path = Path::new("test.ts");
+    let symbols = TsAstSlicer::analyze_file(path, ts_code).expect("Should parse TS symbols");
+    assert_eq!(symbols.len(), 4);
+
+    let checkout = symbols.iter().find(|s| s.name == "checkout").unwrap();
+    assert!(checkout.is_exported);
+    assert!(!checkout.is_contract);
+    assert_eq!(checkout.line_range, (1, 1));
+    assert_eq!(
+        &ts_code[checkout.byte_range.0..checkout.byte_range.1],
+        "checkout = () => 1"
+    );
+    assert!(!checkout.signature_hash.is_empty());
+
+    // Multiple declarators in one statement get distinct precise spans.
+    let tax_rate = symbols.iter().find(|s| s.name == "TAX_RATE").unwrap();
+    let compute_total = symbols.iter().find(|s| s.name == "computeTotal").unwrap();
+    assert!(tax_rate.is_exported);
+    assert!(compute_total.is_exported);
+    assert_eq!(tax_rate.line_range, (2, 2));
+    assert_eq!(
+        &ts_code[tax_rate.byte_range.0..tax_rate.byte_range.1],
+        "TAX_RATE = 0.2"
+    );
+    assert!(compute_total.byte_range.0 > tax_rate.byte_range.1);
+    assert_ne!(tax_rate.signature_hash, compute_total.signature_hash);
+
+    // Local bindings are indexed but must not become exports.
+    let local = symbols.iter().find(|s| s.name == "localHelper").unwrap();
+    assert!(!local.is_exported);
+}
+
+#[test]
+fn test_ast_slicer_variable_symbol_mutation_and_destructuring() {
+    let ts_code = "export const persistOrder = (order: unknown) => { db.save(order); };\n\
+export const { destructured } = makeThing();\n";
+
+    let path = Path::new("test.ts");
+    let symbols = TsAstSlicer::analyze_file(path, ts_code).expect("Should parse TS symbols");
+
+    let persist = symbols.iter().find(|s| s.name == "persistOrder").unwrap();
+    assert!(persist.is_exported);
+    assert!(persist.mutates_state);
+
+    // Destructured bindings have no single name/span identity; skipped like contract extraction.
+    assert!(symbols.iter().all(|s| s.name != "destructured"));
+}
+
+#[test]
 fn test_class_public_surface_mutation_detection() {
     let ts_before = r#"
 export class TaxCalculator {

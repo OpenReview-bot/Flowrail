@@ -62,6 +62,63 @@ export class CheckoutController {
 }
 
 #[test]
+fn test_build_from_directory_indexes_exported_arrow_functions() {
+    let temp_dir = std::env::temp_dir().join(format!("flowrail_arrow_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src/checkout")).unwrap();
+
+    let service_code = r#"
+export const checkout = () => {
+    return 1;
+};
+"#;
+    fs::write(
+        temp_dir.join("src/checkout/checkout.service.ts"),
+        service_code,
+    )
+    .unwrap();
+
+    let controller_code = r#"
+import { checkout } from "./checkout.service";
+
+export class CheckoutController {
+    processCheckout(): number {
+        return checkout();
+    }
+}
+"#;
+    fs::write(
+        temp_dir.join("src/checkout/checkout.controller.ts"),
+        controller_code,
+    )
+    .unwrap();
+
+    let graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+
+    let checkout_node = graph.get_node_by_symbol("src/checkout/checkout.service.ts#checkout");
+    assert!(
+        checkout_node.is_some(),
+        "Exported const arrow function must be indexed as a graph node"
+    );
+    assert!(checkout_node.unwrap().is_exported);
+
+    // The arrow-function node participates in call edges from its importers.
+    let ctrl_idx = graph
+        .get_node_index("src/checkout/checkout.controller.ts#CheckoutController")
+        .expect("controller node");
+    let checkout_idx = graph
+        .get_node_index("src/checkout/checkout.service.ts#checkout")
+        .expect("checkout node index");
+    assert!(
+        graph.graph.find_edge(ctrl_idx, checkout_idx).is_some(),
+        "Controller must have a call edge to the arrow-function node"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn test_update_file_in_graph_removes_deleted_symbols() {
     let temp_dir =
         std::env::temp_dir().join(format!("flowrail_update_test_{}", std::process::id()));
@@ -304,6 +361,44 @@ export function report(amount: number): number { return checkout(amount) + 1; }\
     assert!(
         gate_symbols.contains(&"src/orders.ts#computeTax"),
         "mutation corridor must include the target computeTax, got {gate_symbols:?}"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_same_name_interface_and_value_preserves_contract_role() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "flowrail_same_name_type_value_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("src")).unwrap();
+
+    let model_path = temp_dir.join("src/model.ts");
+    fs::write(
+        &model_path,
+        "export interface Item { id: number }\nexport const Item = (id: number): Item => ({ id });\n",
+    )
+    .unwrap();
+
+    let mut graph = ScipGraphBuilder::build_from_directory(&temp_dir)
+        .expect("Should build graph from directory");
+    let idx = graph.symbol_to_index["src/model.ts#Item"];
+    assert_eq!(
+        graph.graph[idx].role,
+        flowrail_core::graph::NodeRole::ContractDefinition,
+        "Value declaration with the same name must not overwrite ContractDefinition"
+    );
+    assert_eq!(graph.graph[idx].line_range, (1, 1));
+
+    ScipGraphBuilder::update_file_in_graph(&mut graph, &model_path, &temp_dir)
+        .expect("Should incrementally update file in graph");
+    let idx = graph.symbol_to_index["src/model.ts#Item"];
+    assert_eq!(
+        graph.graph[idx].role,
+        flowrail_core::graph::NodeRole::ContractDefinition,
+        "Incremental update must also preserve ContractDefinition for same-named type/value"
     );
 
     let _ = fs::remove_dir_all(&temp_dir);

@@ -396,6 +396,33 @@ impl TsAstSlicer {
                 }
                 out
             }
+            Declaration::VariableDeclaration(var_decl) => var_decl
+                .declarations
+                .iter()
+                .filter_map(|declarator| {
+                    // Only named bindings get a node; destructuring has no single identity.
+                    let oxc_ast::ast::BindingPatternKind::BindingIdentifier(ident) =
+                        &declarator.id.kind
+                    else {
+                        return None;
+                    };
+                    let d_start = declarator.span.start as usize;
+                    let d_end = declarator.span.end as usize;
+                    let d_slice = &source_text[d_start..d_end.min(source_text.len())];
+                    Some(ExtractedTsSymbol {
+                        name: ident.name.to_string(),
+                        byte_range: (d_start, d_end),
+                        line_range: (
+                            Self::byte_to_line(line_starts, d_start),
+                            Self::byte_to_line(line_starts, d_end),
+                        ),
+                        is_exported,
+                        is_contract: false,
+                        mutates_state: Self::slice_mutates_state(d_slice),
+                        signature_hash: blake3::hash(d_slice.as_bytes()).to_hex().to_string(),
+                    })
+                })
+                .collect(),
             _ => Vec::new(),
         }
     }

@@ -49,10 +49,14 @@ impl ScipGraphBuilder {
                 }
 
                 let start_line = occ.range.first().copied().unwrap_or(0) as usize + 1;
+                let occ_name = Self::short_display_name(&occ.symbol);
                 let matched_ast = ast_symbols
                     .iter()
                     .filter(|s| start_line >= s.line_range.0 && start_line <= s.line_range.1)
-                    .min_by_key(|s| s.line_range.1.saturating_sub(s.line_range.0));
+                    .min_by_key(|s| {
+                        let name_mismatch = usize::from(s.name != occ_name);
+                        (name_mismatch, s.line_range.1.saturating_sub(s.line_range.0))
+                    });
 
                 let (byte_range, line_range, role, sig_hash, mutates, is_exp) =
                     if let Some(ast_sym) = matched_ast {
@@ -178,22 +182,7 @@ impl ScipGraphBuilder {
 
             let mut node_list = Vec::new();
             for sym in symbols {
-                let symbol_id = format!("{}#{}", rel_path, sym.name);
-                let role =
-                    Self::classify_role(&rel_path, &sym.name, sym.is_contract, sym.mutates_state);
-
-                let node = SemanticNode {
-                    symbol_id: symbol_id.clone(),
-                    display_name: sym.name.clone(),
-                    file_path: rel_path.clone(),
-                    byte_range: sym.byte_range,
-                    line_range: sym.line_range,
-                    role,
-                    signature_hash: sym.signature_hash,
-                    mutates_domain_state: sym.mutates_state,
-                    is_exported: sym.is_exported,
-                };
-                graph.upsert_node(node.clone());
+                let node = Self::upsert_ast_symbol(&mut graph, &rel_path, &sym);
                 node_list.push(node);
             }
             file_symbols_map.insert(rel_path.clone(), node_list);
@@ -459,27 +448,46 @@ impl ScipGraphBuilder {
 
         let mut updated_symbols = Vec::new();
         for sym in symbols {
-            let symbol_id = format!("{}#{}", rel_path, sym.name);
-            let role =
-                Self::classify_role(&rel_path, &sym.name, sym.is_contract, sym.mutates_state);
-
-            let node = SemanticNode {
-                symbol_id: symbol_id.clone(),
-                display_name: sym.name.clone(),
-                file_path: rel_path.clone(),
-                byte_range: sym.byte_range,
-                line_range: sym.line_range,
-                role,
-                signature_hash: sym.signature_hash,
-                mutates_domain_state: sym.mutates_state,
-                is_exported: sym.is_exported,
-            };
-
-            graph.upsert_node(node);
-            updated_symbols.push(symbol_id);
+            let node = Self::upsert_ast_symbol(graph, &rel_path, &sym);
+            updated_symbols.push(node.symbol_id);
         }
 
         Ok(updated_symbols)
+    }
+
+    /// Upserts an AST-extracted symbol while preserving `ContractDefinition` identity
+    /// when a type and value share the same TypeScript symbol name (declaration merging).
+    fn upsert_ast_symbol(
+        graph: &mut CodebaseGraph,
+        rel_path: &str,
+        sym: &crate::ast_slicer::ExtractedTsSymbol,
+    ) -> SemanticNode {
+        let symbol_id = format!("{}#{}", rel_path, sym.name);
+        let role = Self::classify_role(rel_path, &sym.name, sym.is_contract, sym.mutates_state);
+
+        if let Some(&idx) = graph.symbol_to_index.get(&symbol_id)
+            && graph.graph[idx].role == NodeRole::ContractDefinition
+            && role != NodeRole::ContractDefinition
+        {
+            let existing = &mut graph.graph[idx];
+            existing.mutates_domain_state |= sym.mutates_state;
+            existing.is_exported |= sym.is_exported;
+            return existing.clone();
+        }
+
+        let node = SemanticNode {
+            symbol_id,
+            display_name: sym.name.clone(),
+            file_path: rel_path.to_string(),
+            byte_range: sym.byte_range,
+            line_range: sym.line_range,
+            role,
+            signature_hash: sym.signature_hash.clone(),
+            mutates_domain_state: sym.mutates_state,
+            is_exported: sym.is_exported,
+        };
+        graph.upsert_node(node.clone());
+        node
     }
 
     pub fn collect_ts_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> Result<()> {
