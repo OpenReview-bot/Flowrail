@@ -137,7 +137,14 @@ fn load_graph(workspace: &std::path::Path) -> Result<flowrail_core::graph::Codeb
     }
 
     // Fast local AST fallback
-    ScipGraphBuilder::build_from_directory(workspace)
+    let (graph, diagnostics) = ScipGraphBuilder::build_from_directory_with_diagnostics(workspace)?;
+    for diag in &diagnostics {
+        eprintln!(
+            "[flowrail] Incomplete index: {}: {}",
+            diag.file_path, diag.message
+        );
+    }
+    Ok(graph)
 }
 
 fn main() -> Result<()> {
@@ -550,8 +557,8 @@ fn main() -> Result<()> {
                 let codex_toml = codex_dir.join("config.toml");
                 if force || !codex_toml.exists() {
                     let toml_content = format!(
-                        "[mcp_servers.flowrail]\ncommand = \"flowrail\"\nargs = [\"--workspace\", \"{}\", \"mcp\"]\nstartup_timeout_sec = 30.0\ntool_timeout_sec = 450.0\n",
-                        workspace_arg
+                        "[mcp_servers.flowrail]\ncommand = \"flowrail\"\nargs = [\"--workspace\", {}, \"mcp\"]\nstartup_timeout_sec = 30.0\ntool_timeout_sec = 450.0\n",
+                        toml_basic_string(&workspace_arg)
                     );
                     std::fs::write(&codex_toml, toml_content)?;
                     println!("  [OK] Created Codex config: {}", codex_toml.display());
@@ -815,6 +822,28 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+// TOML basic strings cannot contain raw quotes, backslashes, or control
+// characters; escape them so any valid path round-trips through the config.
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn parse_slice_intent(intent: &str) -> Result<SliceIntent> {
