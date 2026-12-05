@@ -735,8 +735,7 @@ fn test_propose_edit_checkpoint_failure_aborts_without_disk_mutation() {
 
     // The durable journal now holds the checkpoint with the original bytes,
     // so a restart can recover the pre-edit state.
-    let journal: Value =
-        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    let journal: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(
         journal["checkpoints"]["0"]["original_content"],
         json!(original_code),
